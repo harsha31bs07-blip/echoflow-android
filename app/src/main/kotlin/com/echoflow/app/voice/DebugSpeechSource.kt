@@ -37,6 +37,7 @@ internal class DebugSpeechSource private constructor(
     private var worker: Thread? = null
 
     fun attach(intent: Intent) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
         intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readSide)
         intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
         intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)

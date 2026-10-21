@@ -9,3 +9,17 @@ captures/
 
 # Temporary worktrees used by Claude Code agents
 .claude/worktrees/
+
+# wrangler files
+.wrangler
+.dev.vars*
+!.dev.vars.example
+.env*
+!.env.example
+
+# Beta feedback exports
+/beta-feedback/*.csv
+
+# Local Apps Script project and authentication metadata
+.clasp.json
+.clasprc*.json

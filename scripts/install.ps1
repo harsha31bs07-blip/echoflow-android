@@ -1,23 +1,20 @@
-﻿# Build the debug APK, install it, and turn EchoFlow's accessibility service back on
-# (reinstalling disables it). Usage: .\scripts\install.ps1 [-Test]
-param([switch]$Test)
-$env:JAVA_HOME = "C:\Users\HARSHA B S\.jdks\jbr-21.0.11"
-$adb = "C:\Android\Sdk\platform-tools\adb.exe"
-$tasks = @(":app:assembleDebug")
-if ($Test) { $tasks = @(":core:test") + $tasks }
-& .\gradlew.bat @tasks --console=plain *> "$env:TEMP\echoflow-build.log"
-if ($LASTEXITCODE -ne 0) {
-    "BUILD FAILED"
-    Get-Content "$env:TEMP\echoflow-build.log" | Select-String -Pattern "\.kt:\d+|FAILED|AssertionFailed|expected" | Select-Object -First 15
-    exit 1
+# Install a supplied debug APK, or build one when -ApkPath is omitted.
+# -Edition prism (com.echoflow, the PRISM demo app; default) or beta (app.tryechoflow).
+param([switch]$Test, [string]$ApkPath, [ValidateSet('prism', 'beta')][string]$Edition = 'prism',
+    [string]$AdbPath = 'C:\Android\Sdk\platform-tools\adb.exe')
+. "$PSScriptRoot\device-test.ps1"
+if (-not $ApkPath) {
+    # JDK 17-21: an existing JAVA_HOME wins, else the IntelliJ-downloaded JBR 21 in the user's home.
+    $jbr = Join-Path $env:USERPROFILE '.jdks\jbr-21.0.11'
+    if (-not $env:JAVA_HOME -and (Test-Path $jbr)) { $env:JAVA_HOME = $jbr }
+    $flavor = $Edition.Substring(0, 1).ToUpper() + $Edition.Substring(1)
+    $tasks = @(":app:assemble${flavor}Debug")
+    if ($Test) { $tasks = @(':core:test') + $tasks }
+    & .\gradlew.bat @tasks --console=plain *> "$env:TEMP\echoflow-build.log"
+    if ($LASTEXITCODE -ne 0) { throw 'Build failed. Installation was not attempted.' }
+    $ApkPath = "app\build\outputs\apk\$Edition\debug\app-$Edition-debug.apk"
 }
-"build ok"
-& $adb install -r app\build\outputs\apk\debug\app-debug.apk | Select-Object -Last 1
-# Off, then on: a service Android marked "crashed" (after a force-stop) only rebinds on a change.
-& $adb shell settings delete secure enabled_accessibility_services
-Start-Sleep 1
-& $adb shell settings put secure enabled_accessibility_services com.echoflow/com.echoflow.app.accessibility.EchoAccessibilityService
-& $adb shell settings put secure accessibility_enabled 1
-& $adb shell pm grant com.echoflow android.permission.RECORD_AUDIO
-& $adb shell svc power stayon usb
-Start-Sleep 3
+if (-not (Test-Path -LiteralPath $ApkPath -PathType Leaf)) { throw 'APK file not found.' }
+Assert-EchoMainDevice $AdbPath
+Invoke-EchoAdb $AdbPath @('install','-r',$ApkPath) | Out-Null
+Write-Output 'APK installed. If Android disabled accessibility, enable EchoFlow manually; other services and phone settings were left unchanged.'

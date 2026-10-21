@@ -139,7 +139,7 @@ class EchoBubble(
         runCatching { wm.removeView(r); wm.addView(r, params()) }
     }
 
-    fun show() {
+    fun show(introPanel: Boolean = true) {
         if (root != null) return
 
         // Mode label ("● Working"), tinted like the edge glow for that mode.
@@ -256,7 +256,9 @@ class EchoBubble(
         done.visibility = View.GONE
         stop.visibility = View.GONE
         wm.addView(root, params())
-        if (minimal()) main.postDelayed(collapse, FIRST_COLLAPSE_MS)
+        if (minimal()) {
+            if (introPanel) main.postDelayed(collapse, FIRST_COLLAPSE_MS) else setCollapsed(true)
+        }
     }
 
     fun setVisible(visible: Boolean) {
@@ -464,6 +466,9 @@ class EchoBubble(
         private var dragging = false
         private val slop = android.view.ViewConfiguration.get(service).scaledTouchSlop
 
+        // Taps return false to View's existing click/long-click handling; calling performClick
+        // here too would start listening twice. Only drags consume the touch sequence.
+        @android.annotation.SuppressLint("ClickableViewAccessibility")
         override fun onTouch(v: View, e: android.view.MotionEvent): Boolean {
             val screenH = service.resources.displayMetrics.heightPixels.toFloat()
             val screenW = service.resources.displayMetrics.widthPixels.toFloat()

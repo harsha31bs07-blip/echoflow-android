@@ -25,13 +25,17 @@ import android.widget.TextView
 import com.echoflow.app.BuildConfig
 import com.echoflow.app.EchoRuntime
 import com.echoflow.app.orchestrator.Mode
+import com.echoflow.app.orchestrator.MainActivityCommandEntry
 import com.echoflow.app.orchestrator.UiState
+import com.echoflow.app.store.StoreSnapshot
+import com.echoflow.app.store.StorageException
 import com.echoflow.core.bus.EchoEvent
 import com.echoflow.core.flow.Flow
 import com.echoflow.core.runlog.RunRecord
 import com.echoflow.core.safety.GuardState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -76,6 +80,8 @@ class MainActivity : Activity() {
     private lateinit var debugInfo: TextView
 
     private var showRunDetails = false
+    private var resumedForCommands = false
+    private var commandEntry: MainActivityCommandEntry? = null
 
     /** One row of the setup checklist: an indicator circle, a title, and actions shown until done. */
     private class CheckStep(val row: LinearLayout, val indicator: TextView, val title: TextView, val note: TextView, val actions: LinearLayout)
@@ -118,8 +124,42 @@ class MainActivity : Activity() {
         jobs += scope.launch {
             EchoRuntime.orchestrator.state.collect { s ->
                 showState(s)
-                refreshFlowsAndRuns()
             }
+        }
+        jobs += scope.launch {
+            val stores = EchoRuntime.orchestrator
+            combine(stores.flows.state, stores.runs.state) { lessons, history -> lessons to history }
+                .collect { (lessons, history) -> showStoredData(lessons, history) }
+        }
+        reloadStoredData()
+    }
+
+    // System dialogs (microphone, battery) only pause this screen, so onStart doesn't run when
+    // they close; without this the setup checklist keeps showing a step that's already done.
+    override fun onResume() {
+        super.onResume()
+        resumedForCommands = true
+        updateCommandEntry(hasWindowFocus())
+        refresh()
+    }
+
+    override fun onPause() {
+        resumedForCommands = false
+        updateCommandEntry(false)
+        super.onPause()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        updateCommandEntry(hasFocus)
+    }
+
+    private fun updateCommandEntry(hasFocus: Boolean) {
+        if (resumedForCommands && hasFocus) {
+            if (commandEntry == null) commandEntry = MainActivityCommandEntry()
+        } else {
+            commandEntry?.invalidate()
+            commandEntry = null
         }
     }
 
@@ -149,7 +189,9 @@ class MainActivity : Activity() {
         }
         accessStep = checkStep(1, "Turn on EchoFlow in Accessibility", "Lets EchoFlow see the screen and tap for you.")
         accessStep.actions.apply {
-            addView(kit.primaryButton("Turn on EchoFlow") { openOwnAccessibilitySwitch() })
+            addView(kit.primaryButton("Turn on EchoFlow") {
+                if (EchoRuntime.prefs.accessibilityDisclosureAccepted) openOwnAccessibilitySwitch() else showAccessibilityDisclosure()
+            })
             addView(kit.caption(whereIsTheSwitch()).apply { setPadding(0, kit.dp(8), 0, 0) })
             // Android 13+ greys out the toggle for apps installed from a file until this is allowed.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -194,7 +236,7 @@ class MainActivity : Activity() {
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 },
             ))
-            addView(kit.caption("Hands-free: in Accessibility settings → EchoFlow automation → shortcut, choose the accessibility button or holding both volume keys. It starts listening without touching the screen.").apply {
+            addView(kit.caption("Hands-free: in Accessibility settings → $serviceName → shortcut, choose the accessibility button or holding both volume keys. It starts listening without touching the screen.").apply {
                 setPadding(0, kit.dp(8), 0, 0)
             })
         }
@@ -233,13 +275,44 @@ class MainActivity : Activity() {
         startActivity(list)
     }
 
+    /**
+     * Shown before the user is sent to Settings: what the accessibility service reads and does,
+     * and what leaves the phone. Needs an explicit "Agree" before EchoFlow asks for the switch.
+     */
+    private fun showAccessibilityDisclosure() {
+        android.app.AlertDialog.Builder(this)
+            .setTitle("How EchoFlow uses Accessibility")
+            .setMessage(
+                "EchoFlow uses Android's Accessibility service to read what's on your screen and to tap and type for you. " +
+                    "That's how it learns a task when you show it once, and repeats it when you ask.\n\n" +
+                    "• It reads screen content (buttons, labels and text) only to learn and replay your tasks.\n" +
+                    "• Your lessons and run history stay on this phone. There's no account, and no ads or analytics.\n" +
+                    "• It never acts on payment, OTP, password or login screens, and never records what you type there.\n" +
+                    "• Optional AI help is off unless you turn it on. When on, it receives your command and, only if a run is stuck, " +
+                    "the on-screen labels with typed text removed.\n\n" +
+                    "You can turn EchoFlow off any time in Settings → Accessibility."
+            )
+            .setPositiveButton("Agree and continue") { _, _ ->
+                EchoRuntime.prefs.accessibilityDisclosureAccepted = true
+                openOwnAccessibilitySwitch()
+            }
+            .setNegativeButton("Not now", null)
+            .setNeutralButton("Privacy policy") { _, _ ->
+                runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://tryechoflow.app/privacy"))) }
+            }
+            .show()
+    }
+
+    /** The service's name in Accessibility settings: differs between the prism and beta builds. */
+    private val serviceName: String get() = getString(com.echoflow.app.R.string.accessibility_service_label)
+
     /** Where EchoFlow's switch sits in this brand's Accessibility settings. */
     private fun whereIsTheSwitch(): String = when (Build.MANUFACTURER.lowercase()) {
-        "samsung" -> "Then tap Installed apps → EchoFlow automation → turn it on. You'll come straight back here."
-        "oneplus", "oppo", "realme" -> "Then tap Downloaded apps (or Installed services) → EchoFlow automation → turn it on. You'll come straight back here."
-        "xiaomi", "redmi", "poco" -> "Then tap Downloaded apps → EchoFlow automation → turn it on. You'll come straight back here."
-        "vivo", "iqoo" -> "Then tap Installed services → EchoFlow automation → turn it on. You'll come straight back here."
-        else -> "Then tap Downloaded apps → EchoFlow automation → turn it on. You'll come straight back here."
+        "samsung" -> "Then tap Installed apps → $serviceName → turn it on. You'll come straight back here."
+        "oneplus", "oppo", "realme" -> "Then tap Downloaded apps (or Installed services) → $serviceName → turn it on. You'll come straight back here."
+        "xiaomi", "redmi", "poco" -> "Then tap Downloaded apps → $serviceName → turn it on. You'll come straight back here."
+        "vivo", "iqoo" -> "Then tap Installed services → $serviceName → turn it on. You'll come straight back here."
+        else -> "Then tap Downloaded apps → $serviceName → turn it on. You'll come straight back here."
     }
 
     /** The next setup step at once, instead of waiting for the user to find its button. */
@@ -348,9 +421,10 @@ class MainActivity : Activity() {
             contentDescription = "Speak a command"
             layoutParams = LinearLayout.LayoutParams(kit.dp(52), kit.dp(52)).apply { marginEnd = kit.dp(8) }
             setOnClickListener {
+                val entry = commandEntry ?: return@setOnClickListener
                 it.performHapticFeedback(android.view.HapticFeedbackConstants.CONTEXT_CLICK)
                 hideKeyboard()
-                EchoRuntime.orchestrator.onSpeakPressed()
+                EchoRuntime.orchestrator.onMainActivitySpeakPressed(entry)
             }
         }
         card.addView(kit.row(speak, input, send).apply { setPadding(0, kit.dp(14), 0, 0) })
@@ -389,10 +463,11 @@ class MainActivity : Activity() {
         advancedBox = kit.card {
             // Optional LLM: the user's own key, so the APK ships without one.
             addView(kit.text("AI help (optional)", 15f, Palette.TEXT, bold = true))
-            addView(kit.caption("Paste a Gemini API key (free at aistudio.google.com) and EchoFlow gets two extras: it understands looser wordings without asking \"Do you want me to…?\" first, " +
-                "and when a run gets stuck on a screen it wasn't taught (an unfamiliar pop-up, a renamed button) it asks Gemini what to try. " +
-                "Gemini sees your command, the names of your learned flows and, only when stuck, the screen's button and text labels (typed text and numbers removed; never payment or login screens). " +
-                "EchoFlow checks every suggestion and never pays. The key stays on this phone."))
+            addView(kit.caption("With AI help, EchoFlow gets two extras: it understands looser wordings without asking \"Do you want me to…?\" first, " +
+                "and when a run gets stuck on a screen it wasn't taught (an unfamiliar pop-up, a renamed button) it asks the AI what to try. " +
+                "The relay sees your command and learned lesson names. When stuck, AI help also sees task details and redacted screen labels; task details can include your answers. Sensitive screens are blocked. " +
+                "EchoFlow checks every suggestion and never pays. " +
+                "With your own Gemini key, matching also sends taught examples and saved parameter values directly to Google. The key is saved on this phone."))
             keyInput = EditText(this@MainActivity).apply {
                 hint = "Gemini API key"
                 setHintTextColor(Palette.MUTED)
@@ -423,15 +498,48 @@ class MainActivity : Activity() {
             keyStatus = kit.caption("")
             addView(keyStatus)
             keyTest = kit.caption("")
-            if (BuildConfig.GEMINI_RELAY_URL.isNotBlank()) {
-                addView(kit.caption("Without a key, this build asks Gemini through EchoFlow's relay: same data as above, and the relay keeps only a daily request count."))
+            if (BuildConfig.AI_RELAY_URL.isNotBlank()) {
+                addView(kit.caption("Invited beta testers can use shared AI help by pasting their private beta token below. Keep it private. Without access, EchoFlow still matches on the phone."))
+                val tokenStatus = kit.caption(if (EchoRuntime.prefs.relayInstallToken.isBlank()) "No beta token saved." else "Beta token saved on this phone.")
+                val tokenInput = EditText(this@MainActivity).apply {
+                    hint = "Private beta token"
+                    contentDescription = "Private beta token"
+                    inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    setSingleLine()
+                    setTextColor(Palette.TEXT)
+                    setHintTextColor(Palette.MUTED)
+                    minHeight = kit.dp(48)
+                    setPadding(kit.dp(14), kit.dp(10), kit.dp(14), kit.dp(10))
+                    background = kit.rounded(Color.WHITE, 14f, Palette.LINE, 1.5f)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+                }
+                addView(tokenInput)
+                addView(buttonRow(
+                    kit.primaryButton("Save beta token", Palette.MINT) {
+                        val token = tokenInput.text.toString().trim()
+                        if (token.length <= 2048 && Regex("^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$").matches(token)) {
+                            EchoRuntime.prefs.relayInstallToken = token
+                            tokenInput.setText("")
+                            tokenStatus.text = "Beta token saved on this phone."
+                            (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)?.hideSoftInputFromWindow(tokenInput.windowToken, 0)
+                            refresh()
+                        } else tokenStatus.text = "Paste the complete beta token you received."
+                    }.apply { layoutParams = halfWidth(end = 4) },
+                    kit.secondaryButton("Remove token", Palette.RED) {
+                        EchoRuntime.prefs.relayInstallToken = ""
+                        tokenInput.setText("")
+                        tokenStatus.text = "No beta token saved."
+                        refresh()
+                    }.apply { layoutParams = halfWidth(start = 4) },
+                ))
+                addView(tokenStatus)
             }
             addView(kit.secondaryButton("Test AI help") {
-                keyTest.text = "Asking Gemini…"
+                keyTest.text = "Testing AI help…"
                 scope.launch {
                     keyTest.text = com.echoflow.app.llm.GeminiClient(apiKey = {
                         EchoRuntime.prefs.geminiKey.ifBlank { BuildConfig.GEMINI_API_KEY }
-                    }).test()
+                    }, installToken = { EchoRuntime.prefs.relayInstallToken }).test()
                 }
             }.apply { contentDescription = "Test AI help" })
             addView(keyTest)
@@ -478,15 +586,17 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------- actions
 
     private fun sendTyped() {
+        val entry = commandEntry ?: return
         val t = input.text.toString().trim()
         if (t.isEmpty()) return
-        EchoRuntime.orchestrator.onTyped(t)
+        EchoRuntime.orchestrator.onMainActivityTyped(t, entry)
         input.setText("")
         hideKeyboard()
     }
 
     private fun send(command: String) {
-        EchoRuntime.orchestrator.onTyped(command)
+        val entry = commandEntry ?: return
+        EchoRuntime.orchestrator.onMainActivityTyped(command, entry)
         hideKeyboard()
     }
 
@@ -587,8 +697,8 @@ class MainActivity : Activity() {
             else -> "Turn on EchoFlow in Accessibility"
         }
         accessStep.note.text = when {
-            stopped -> "It's still switched on, but not running (some phones do this when an app is swiped away or the phone saves battery). Open Accessibility settings, turn EchoFlow automation off, then on again."
-            switchedOff -> "This happens when an app is force-closed or the phone saves battery. Turn EchoFlow automation back on, then allow it in the background (step 3) so it stays on."
+            stopped -> "It's still switched on, but not running (some phones do this when an app is swiped away or the phone saves battery). Open Accessibility settings, turn $serviceName off, then on again."
+            switchedOff -> "This happens when an app is force-closed or the phone saves battery. Turn $serviceName back on, then allow it in the background (step 3) so it stays on."
             else -> "Lets EchoFlow see the screen and tap for you."
         }
         setupCard.visibility = if (connected && mic && keep) View.GONE else View.VISIBLE
@@ -599,32 +709,60 @@ class MainActivity : Activity() {
             is GuardState.Tripped -> "handed off (${state.trip.kind})"
         }
         val snapshot = EchoRuntime.snapshots.current()
-        val relayOn = BuildConfig.GEMINI_RELAY_URL.isNotBlank()
-        val geminiOn = EchoRuntime.prefs.geminiKey.isNotBlank() || BuildConfig.GEMINI_API_KEY.isNotBlank() || relayOn
+        val relayOn = BuildConfig.AI_RELAY_URL.isNotBlank()
+        val relayReady = relayOn && (EchoRuntime.prefs.relayInstallToken.isNotBlank() ||
+            (BuildConfig.DEBUG && BuildConfig.AI_RELAY_URL.startsWith("http://")))
+        val geminiOn = EchoRuntime.prefs.geminiKey.isNotBlank() || BuildConfig.GEMINI_API_KEY.isNotBlank() || relayReady
         keyStatus.text = when {
             EchoRuntime.prefs.geminiKey.isNotBlank() -> "✓ Gemini is on with your key."
             BuildConfig.GEMINI_API_KEY.isNotBlank() -> "✓ Gemini is on (key built into this APK)."
-            relayOn -> "✓ AI help is on through EchoFlow's shared relay (no key needed; limited per day). Paste your own key to use it instead."
+            relayOn && EchoRuntime.prefs.relayInstallToken.isNotBlank() -> "Beta token saved for shared AI help (limited per day)."
+            relayOn -> "Shared AI help needs your beta token. Local matching remains available."
             else -> "Off: EchoFlow matches commands on the phone and confirms looser wordings first."
         }
         debugInfo.text = "Accessibility service: ${if (connected) "on" else "off"} · Mic: ${if (mic) "allowed" else "not allowed"}\n" +
             "Screen: ${snapshot?.packageName ?: "—"} · ${snapshot?.diagnostics?.summary() ?: "—"}\n" +
             "Verdict: ${EchoRuntime.guard.lastVerdict?.summary() ?: "—"} · Guard: $guard\n" +
-            "Paraphrase AI (Gemini): ${if (!geminiOn) "off — no key, local matching only" else "on (${BuildConfig.GEMINI_MODEL})"}" +
+            "Paraphrase AI: ${when { !geminiOn -> "off — no key, local matching only"; EchoRuntime.prefs.geminiKey.isBlank() && BuildConfig.GEMINI_API_KEY.isBlank() -> "on (shared relay)"; else -> "on (Gemini, ${BuildConfig.GEMINI_MODEL})" }}" +
             "\nRestricted settings hint: ${if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) "may apply" else "n/a"}"
-        refreshFlowsAndRuns()
     }
 
-    private fun refreshFlowsAndRuns() {
-        val flows = EchoRuntime.orchestrator.flows.all()
+    private fun reloadStoredData() {
+        jobs += scope.launch {
+            // Each store publishes its own failure so an unreadable lesson directory does not
+            // prevent history from loading (or vice versa).
+            try { EchoRuntime.orchestrator.flows.all() } catch (e: StorageException) { }
+            try { EchoRuntime.orchestrator.runs.recent() } catch (e: StorageException) { }
+        }
+    }
+
+    private fun showStoredData(lessons: StoreSnapshot<Flow>, history: StoreSnapshot<RunRecord>) {
+        val flows = lessons.records
         showExamples(flows)
 
         flowsBox.removeAllViews()
-        if (flows.isEmpty()) flowsBox.addView(emptyFlowsCard())
+        storageNotice(flowsBox, lessons, "lesson")
+        if (!lessons.loaded && !lessons.loadFailed) flowsBox.addView(kit.caption("Loading saved lessons…"))
+        else if (flows.isEmpty() && !lessons.loadFailed && lessons.unreadableFiles == 0) flowsBox.addView(emptyFlowsCard())
         flows.forEach { flowsBox.addView(flowCard(it)) }
 
         lastRunBox.removeAllViews()
-        lastRunBox.addView(lastRunCard(EchoRuntime.orchestrator.runs.last()))
+        storageNotice(lastRunBox, history, "run history")
+        if (!history.loaded && !history.loadFailed) lastRunBox.addView(kit.caption("Loading run history…"))
+        else if (history.records.isNotEmpty() || (!history.loadFailed && history.unreadableFiles == 0)) {
+            lastRunBox.addView(lastRunCard(history.records.firstOrNull()))
+        }
+    }
+
+    private fun storageNotice(container: LinearLayout, snapshot: StoreSnapshot<*>, kind: String) {
+        val notices = listOfNotNull(
+            "Couldn't refresh $kind data. Previously loaded data, if any, is shown.".takeIf { snapshot.loadFailed },
+            "${snapshot.unreadableFiles} $kind files couldn't be read. They have been kept; readable records are shown.".takeIf { snapshot.unreadableFiles > 0 },
+            "Recent $kind changes couldn't be saved. Existing saved data has been kept.".takeIf { snapshot.writeFailed },
+        )
+        if (notices.isEmpty()) return
+        container.addView(kit.caption(notices.joinToString("\n")).apply { setTextColor(Palette.RED) })
+        container.addView(kit.secondaryButton("Reload saved data") { reloadStoredData() })
     }
 
     // ---------------------------------------------------------------- examples

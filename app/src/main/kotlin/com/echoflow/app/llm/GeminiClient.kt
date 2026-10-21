@@ -31,18 +31,23 @@ import java.net.URL
  * sees screen contents or makes safety decisions. Returns null when there is no key, no network
  * or no answer within [TIMEOUT_MS] — the local matcher then works alone.
  *
- * With no key, requests go through EchoFlow's relay ([relayUrl], see relay/) if the build has
- * one: the relay holds the key and forwards only these prompts, with a daily cap.
+ * With no key, command matching uses the structured relay /match endpoint. Recovery and the
+ * connection test retain /generate. A pasted key keeps the existing Gemini payload and endpoint.
  */
-class GeminiClient(
+internal class GeminiClient(
     /** Read on every call, so a key pasted in the app takes effect at once. */
     private val apiKey: () -> String = { BuildConfig.GEMINI_API_KEY },
     private val model: String = BuildConfig.GEMINI_MODEL,
-    private val relayUrl: String = BuildConfig.GEMINI_RELAY_URL,
+    relayUrl: String = BuildConfig.AI_RELAY_URL,
+    private val relayTransport: RelayTransport = UrlConnectionRelayTransport,
+    private val installToken: () -> String = { "" },
+    private val connectionFactory: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection },
 ) {
+    private val relayUrl = RelayUrlPolicy.resolve(relayUrl, BuildConfig.DEBUG)
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
-    val enabled: Boolean get() = apiKey().isNotBlank() || relayUrl.isNotBlank()
+    val enabled: Boolean get() = apiKey().isNotBlank() || (relayUrl.isNotBlank() &&
+        ((BuildConfig.DEBUG && relayUrl.startsWith("http://")) || installToken().isNotBlank()))
 
     /** Requests go through the relay (no key on this phone). */
     val viaRelay: Boolean get() = apiKey().isBlank() && relayUrl.isNotBlank()
@@ -52,6 +57,12 @@ class GeminiClient(
 
     suspend fun matchIntent(utterance: String, flows: List<Flow>): LlmIntent? {
         if (!enabled || flows.isEmpty()) return null
+        if (viaRelay) {
+            val relay = RelayMatchClient(relayUrl, relayTransport, installToken = installToken())
+            val advice = relay.matchIntent(utterance, flows)
+            lastError = relay.lastError
+            return advice
+        }
         val catalog = buildJsonArray {
             flows.forEach { f ->
                 add(buildJsonObject {
@@ -94,7 +105,6 @@ class GeminiClient(
         if (!enabled) return null
         val text = generate(RecoveryPrompt.build(request), RECOVERY_TIMEOUT_MS) ?: return null
         val advice = RecoveryPrompt.parse(text, request.screen.map { it.id }.toSet())
-        android.util.Log.i("EchoGemini", "recovery advice for step ${request.stepNumber}: $advice")
         if (advice == null) lastError = "unreadable recovery advice"
         return advice
     }
@@ -104,12 +114,14 @@ class GeminiClient(
      * "Test" button. Returns a short human-readable result.
      */
     suspend fun test(): String {
-        if (!enabled) return "No key saved."
+        if (!enabled) return "AI help is off. Save a beta token or your own key."
         val t0 = System.currentTimeMillis()
         val text = generate("Reply with JSON only: {\"ok\": true}", RECOVERY_TIMEOUT_MS)
         val ms = System.currentTimeMillis() - t0
+        // Through the relay the provider is the relay's business; a pasted key always means Gemini.
+        val who = if (viaRelay) "AI help" else "Gemini"
         val how = if (viaRelay) "via EchoFlow's relay" else model
-        return if (text != null) "✓ Gemini answered in ${"%.1f".format(ms / 1000.0)} s ($how)." else "✗ Gemini didn't answer: ${explain(lastError)}"
+        return if (text != null) "✓ $who answered in ${"%.1f".format(ms / 1000.0)} s ($how)." else "✗ $who didn't answer: ${explain(lastError)}"
     }
 
     private fun explain(error: String?): String = when {
@@ -131,7 +143,7 @@ class GeminiClient(
 
     private suspend fun generateOnce(prompt: String, timeoutMs: Long): String? {
         val relay = viaRelay
-        // The relay is one more hop (Cloudflare, then Google).
+        // The relay is one more hop (Cloudflare, then the AI provider).
         val limit = if (relay) timeoutMs + RELAY_EXTRA_MS else timeoutMs
         return generateVia(relay, prompt, limit)
     }
@@ -145,7 +157,6 @@ class GeminiClient(
             lastError = "timeout"
             call.cancel()
         }
-        if (text == null) android.util.Log.w("EchoGemini", "no answer: $lastError")
         return text
     }
 
@@ -154,15 +165,20 @@ class GeminiClient(
     private fun request(relay: Boolean, prompt: String, timeoutMs: Long): String? =
             runCatching {
                 val url = URL(if (relay) "$relayUrl/generate" else "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
-                val conn = (url.openConnection() as HttpURLConnection).apply {
+                val conn = connectionFactory(url).apply {
                     requestMethod = "POST"
                     connectTimeout = minOf(3_000L, timeoutMs).toInt()
                     readTimeout = timeoutMs.toInt()
                     doOutput = true
                     setRequestProperty("Content-Type", "application/json")
-                    if (relay) setRequestProperty("x-echoflow-client", "1") else setRequestProperty("x-goog-api-key", apiKey())
+                    if (relay) {
+                        instanceFollowRedirects = false
+                        setRequestProperty("x-echoflow-client", "1")
+                        val token = installToken()
+                        if (token.isNotBlank()) setRequestProperty("x-echoflow-install-token", token)
+                    } else setRequestProperty("x-goog-api-key", apiKey())
                 }
-                // The relay sets the model and settings itself and returns Gemini's reply unchanged.
+                // The relay sets the model and settings itself and answers in the same shape as Gemini.
                 val body = if (relay) buildJsonObject { put("prompt", prompt) } else buildJsonObject {
                     put("contents", buildJsonArray {
                         add(buildJsonObject { put("parts", buildJsonArray { add(buildJsonObject { put("text", prompt) }) }) })

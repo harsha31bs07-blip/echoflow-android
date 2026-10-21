@@ -105,6 +105,11 @@ This is an honest list of what EchoFlow can't do yet, or has only partly verifie
 - **A picker in a secure window:** Swiggy's cart-page picker shows black in screenshots, so EchoFlow can't read it. It uses the home-screen bar instead.
 - **Address names that don't match:** the saved label must match what's said ("work" ↔ "Work").
 
+**Numbers that aren't quantities.** A number the teacher taps or types ("calculate seven plus eight" on a
+calculator) becomes a value of its own, so "calculate three plus five" taps 3 and 5. Only numbers shown on
+one key or typed whole count: a two-digit number tapped digit by digit ("17" as 1, 7) is replayed as
+taught, and times ("7 30") aren't understood yet.
+
 ### L11. Cross-app runs (B2)
 **What EchoFlow does.** EchoFlow offers an Amazon-taught flow in Myntra or Flipkart only when the command names that app. It always confirms first, and runs the same steps with the same general recoveries. No LLM is involved.
 

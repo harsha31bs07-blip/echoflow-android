@@ -2,6 +2,7 @@ package com.echoflow.app.accessibility
 
 import android.accessibilityservice.AccessibilityService
 import android.content.SharedPreferences
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
@@ -17,13 +18,16 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import com.echoflow.app.BuildConfig
+import com.echoflow.app.llm.CommandScreenCapture
 import com.echoflow.app.ui.EchoBubble
 import com.echoflow.app.voice.VoiceIO
 import com.echoflow.core.bus.EchoEvent
 import com.echoflow.core.model.ScreenSnapshot
 import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.android.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.echoflow.core.gateway.ActionGateway
 import com.echoflow.core.safety.ResumeResult
 import com.echoflow.core.safety.ScreenVerdict
@@ -70,7 +74,8 @@ class EchoAccessibilityService : AccessibilityService() {
         EchoRuntime.init(applicationContext)
         EchoRuntime.prefs.everConnected = true
         // Turned on from EchoFlow's setup: go back there for the next step, no navigating.
-        if (EchoRuntime.prefs.returnAfterSetup) {
+        val fromSetup = EchoRuntime.prefs.returnAfterSetup
+        if (fromSetup) {
             EchoRuntime.prefs.returnAfterSetup = false
             runCatching {
                 startActivity(Intent(this, com.echoflow.app.ui.MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP))
@@ -86,7 +91,12 @@ class EchoAccessibilityService : AccessibilityService() {
         EchoRuntime.prefs.register(prefListener)
         voice = VoiceIO(this)
         voice.onStatus = { s -> EchoRuntime.orchestrator.status(s) }
-        bubble = EchoBubble(this, EchoRuntime.orchestrator).also { it.show() }
+        // Until setup is finished (microphone granted), the bubble starts tucked away so it doesn't
+        // cover the microphone and battery prompts; the app already says where the handle is.
+        // Some phones (Galaxy S24 FE, Android 16) reconnect the service several times during setup,
+        // so this can't rely on returnAfterSetup, which only the first connection sees.
+        val setupDone = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        bubble = EchoBubble(this, EchoRuntime.orchestrator).also { it.show(introPanel = setupDone && !fromSetup) }
         voice.onSpeechUi = { e -> bubble?.onSpeech(e) }
         // The Android accessibility button, gesture or shortcut (e.g. holding both volume keys,
         // once assigned to EchoFlow in Accessibility settings): speak without touching the screen.
@@ -99,10 +109,21 @@ class EchoAccessibilityService : AccessibilityService() {
         if (BuildConfig.DEBUG) {
             // Debug builds only: `adb shell am broadcast -a com.echoflow.DEBUG_COMMAND --es text "..."`
             // stands in for speech during automated device testing. Never present in release APKs.
-            registerReceiver(debugReceiver, IntentFilter(DEBUG_ACTION), RECEIVER_EXPORTED)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(debugReceiver, IntentFilter(DEBUG_ACTION), RECEIVER_EXPORTED)
+            } else {
+                registerLegacyDebugReceiver()
+            }
         }
         applyPrefs()
         scheduleCapture(0)
+    }
+
+    // API 30–32 have no exported-receiver flag; this ADB hook intentionally accepts broadcasts.
+    // The caller uses explicit flags on API 33+ and never registers it in release builds.
+    @android.annotation.SuppressLint("UnspecifiedRegisterReceiverFlag")
+    private fun registerLegacyDebugReceiver() {
+        registerReceiver(debugReceiver, IntentFilter(DEBUG_ACTION))
     }
 
     private val debugReceiver = object : BroadcastReceiver() {
@@ -145,6 +166,16 @@ class EchoAccessibilityService : AccessibilityService() {
     /** Synchronous capture for the teaching recorder (the screen *before* a tap changes it). */
     fun captureNow(): ScreenSnapshot? = capturer.capture(lastActivity, "teach")?.snapshot
 
+    internal suspend fun captureForCommand(): CommandScreenCapture? = withContext(captureHandler.asCoroutineDispatcher()) {
+        capturer.captureCommand(lastActivity)
+    }
+
+    internal suspend fun captureForAi(): ScreenSnapshot? = withContext(captureHandler.asCoroutineDispatcher()) {
+        val live = capturer.capture(lastActivity, "ai") ?: return@withContext null
+        process(live)
+        live.snapshot
+    }
+
     private val payHighlight by lazy { com.echoflow.app.ui.PayHighlight(this) }
 
     private var tapRelay: com.echoflow.app.ui.TapRelay? = null
@@ -156,7 +187,7 @@ class EchoAccessibilityService : AccessibilityService() {
     fun startTapRelay(recorder: com.echoflow.app.teach.TeachingRecorder) {
         if (tapRelay != null) return
         recorder.relayMode = true
-        tapRelay = com.echoflow.app.ui.TapRelay(this) { x, y ->
+        tapRelay = com.echoflow.app.ui.TapRelay(this, onPassThrough = { recorder.relayPassThrough = it }) { x, y ->
             val snap = captureNow() ?: EchoRuntime.snapshots.current() ?: return@TapRelay true
             when (recorder.recordRelayTap(snap, x, y)) {
                 com.echoflow.app.teach.TeachingRecorder.RelayTap.PAY -> { stopTapRelay(); false } // never passed on

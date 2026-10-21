@@ -11,8 +11,22 @@ It uses **only Android Accessibility Service APIs**: no app SDKs, deep links or 
 | **Team** | *Cryzen* |
 | **Demo video** | *https://github.com/user-attachments/assets/3e3c5dd7-72de-4028-ba6f-9d3c7ba4a296* |
 | **Presentation** | *[EchoFlow_Hackathon_Submission.pptx](docs/EchoFlow_Hackathon_Submission.pptx)* (12 slides, v1.2.3) |
-| **APK** | [`release/EchoFlow.apk`](release/EchoFlow.apk) |
+| **APK** | [`release/EchoFlow.apk`](release/EchoFlow.apk) (the submitted v1.2.3) |
+| **Finals (v1.3)** | This branch. Deck: [EchoFlow_PRISM_Finals.pptx](docs/finals/EchoFlow_PRISM_Finals.pptx) |
 | **AI_Disclosure** | *[LangAI3_0_AI_Disclosure.docx](https://github.com/user-attachments/files/32884109/LangAI3_0_AI_Disclosure.docx)* |
+
+## What's new in v1.3 (finals)
+
+The submission stays frozen at the tag `PRISM_GENAI_HACKATHON_Y2026`. This branch is the later work shown at the finals:
+
+- **"Record my clicks".** Some apps don't tell Android when you tap (Domino's *Add* button, for one). While teaching, say *"record my clicks"* and EchoFlow records each tap itself, then passes it on to the app.
+- **Numbers as values.** Teach *"seven plus eight"* in a calculator, then ask *"three plus five"*. Keypad and switch taps are kept.
+- **Sturdier teaching.** Taps that stay on one screen are kept, taps made while the keyboard is up are recorded, an *Add* button next to only a price learns its product's name, and a search bar's rotating hint isn't mistaken for the item.
+- **Safer replay.** Enter is pressed only in search boxes, never in chat or compose boxes. An address said in a sentence (*"home, please"*) picks that saved address. When a search suggestion opens the restaurant directly, the results-card step is skipped.
+- **Two editions from one codebase.** `prism` (`com.echoflow`) is the hackathon app; `beta` is a separate development build.
+- **Tests:** 287 core and 69 app unit tests per edition, all passing.
+
+The APK in `release/` is still the submitted v1.2.3; build v1.3 from source ([below](#build-and-install)).
 
 ## Judges' quick start (3 minutes)
 1. Install [`release/EchoFlow.apk`](release/EchoFlow.apk) (Android 11+). Open **EchoFlow → Turn on EchoFlow** and switch on **EchoFlow automation** (the app says where it is on your phone's brand, and comes back by itself when it's on). On Android 13+, if the toggle is greyed out, see [the steps below](#enable-the-accessibility-service-judges-read-this).
@@ -118,7 +132,7 @@ Nothing in the code is specific to these apps: any app that shows its screen to 
 ## Project layout
 
 ```
-core/     Pure Kotlin/JVM, unit-tested (130 tests incl. real Swiggy screen fixtures and every official test phrase):
+core/     Pure Kotlin/JVM, unit-tested (287 tests incl. real Swiggy screen fixtures and every official test phrase):
           safety (SafetyGuard, CHECKOUT/PAYMENT/OTP/LOGIN detection), gateway (the only way to act),
           teach (FlowCompiler), nlu (IntentMatcher), decision (DecisionLayer), replay (ReplayEngine),
           flow (weighted ElementResolver), runlog.
@@ -133,8 +147,8 @@ scripts/  Device test helpers (debug builds): install.ps1, run.ps1, echo.ps1.
 You need JDK 17–21 (Android Studio's bundled JBR works) and the Android SDK (compileSdk 35).
 
 ```bash
-./gradlew :core:test :app:assembleDebug     # APK: app/build/outputs/apk/debug/app-debug.apk
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+./gradlew :core:test :app:assemblePrismDebug     # APK: app/build/outputs/apk/prism/debug/app-prism-debug.apk
+adb install -r app/build/outputs/apk/prism/debug/app-prism-debug.apk
 ```
 
 To build and test only the safety core, without the Android SDK: `./gradlew -Pechoflow.jvmOnly=true :core:test`.

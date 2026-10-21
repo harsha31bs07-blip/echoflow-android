@@ -22,6 +22,8 @@ import kotlin.math.hypot
  */
 class TapRelay(
     private val service: AccessibilityService,
+    /** True while the keyboard is up and touches go straight to the app, unrecorded by the layer. */
+    private val onPassThrough: (Boolean) -> Unit = {},
     private val onTap: (x: Int, y: Int) -> Boolean,
 ) {
     private val wm = service.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -62,6 +64,7 @@ class TapRelay(
     /** The keyboard is showing: let typing go straight to it (typing is recorded anyway). */
     fun setKeyboardUp(up: Boolean) = main.post {
         keyboardUp = up
+        onPassThrough(up)
         applyTouchable()
     }
 

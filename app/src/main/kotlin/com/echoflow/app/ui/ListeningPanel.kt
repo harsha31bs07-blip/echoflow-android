@@ -143,8 +143,8 @@ class ListeningPanel(private val service: AccessibilityService, private val onCa
 
     /** One of the user's own learned commands as the example, or how to teach one. */
     private fun hint(): String {
-        val example = runCatching { EchoRuntime.orchestrator.flows.all() }.getOrNull()
-            ?.randomOrNull()?.examples?.firstOrNull()
+        val example = EchoRuntime.orchestrator.flows.state.value.records
+            .randomOrNull()?.examples?.firstOrNull()
             // "…from brik oven on zomato" -> "…from brik oven": short enough to read at a glance.
             ?.let { e -> if (e.length > 36) e.replace(Regex("\\s+(on|in|using)\\s+\\w+$"), "") else e }
             ?.takeIf { it.length <= 52 }

@@ -39,6 +39,10 @@ object Descriptors {
         val own = self.label?.let(TextNormalizer::normalize)
         var cursor = self.parent
         var hops = 0
+        // Labels with no words ("₹149", "1"): Domino's wraps "Add" with just its price, and the
+        // product name sits one level up. Keep climbing for a name; fall back to these.
+        var wordless: List<String>? = null
+        val chain = generateSequence(index) { i -> snapshot.elements[i].parent.takeIf { it >= 0 } }.toSet()
         while (cursor >= 0 && hops < 6) {
             val labels = snapshot.descendants(cursor, maxDepth = 6)
                 .filter { it.visible && !it.editable && it.index != index }
@@ -48,11 +52,25 @@ object Descriptors {
                 .distinct()
                 .toList()
             if (labels.size > MAX_ROW_LABELS) break
-            if (labels.isNotEmpty()) return labels.take(MAX_CONTEXT)
+            if (labels.isNotEmpty()) {
+                if (labels.any { l -> l.any(Char::isLetter) }) {
+                    // Past a price-only box, a container holding another control of the same kind (a
+                    // carousel of several products, each with its "Add") is shared: its names would
+                    // tell no "Add" apart. Keep the price then. (A card's own image or link is fine.)
+                    val mine = snapshot.elements[clickableFor(snapshot, index)]
+                    fun sameKind(c: UiElement) = (mine.viewId != null && c.viewId == mine.viewId) ||
+                        (own != null && (sequenceOf(c) + snapshot.descendants(c.index, maxDepth = 2))
+                            .any { it.label?.let(TextNormalizer::normalize) == own })
+                    val shared = wordless != null && snapshot.descendants(cursor, maxDepth = 6)
+                        .any { it.clickable && it.index != cursor && it.index !in chain && sameKind(it) }
+                    return if (shared) wordless!! else labels.take(MAX_CONTEXT)
+                }
+                if (wordless == null) wordless = labels.take(MAX_CONTEXT)
+            }
             cursor = snapshot.elements[cursor].parent
             hops++
         }
-        return emptyList()
+        return wordless ?: emptyList()
     }
 
     /** Nearest clickable element at or above [index] (text views inside clickable rows). */

@@ -1,6 +1,7 @@
 package com.echoflow.core.nlu
 
 import com.echoflow.core.flow.Flow
+import com.echoflow.core.flow.NumberSlots
 import com.echoflow.core.flow.SlotType
 import com.echoflow.core.flow.SourceSlots
 import com.echoflow.core.text.TextNormalizer
@@ -114,7 +115,7 @@ class IntentMatcher {
                 val item = slots["item"]
                 if (item != null && p.item != null && item != p.item && item.contains(p.item)) slots["item"] = p.item
                 if (p.address != null && "address" !in names) slots["address"] = p.address
-                if (p.quantity != null && "qty" !in names) slots["qty"] = p.quantity.toString()
+                if (p.quantity != null && "qty" !in names && !hasNumberValues(flow)) slots["qty"] = p.quantity.toString()
                 if (slots.values.none { it.isBlank() }) return Candidate(flow, 0.95, slots, "template")
             }
         }
@@ -125,7 +126,7 @@ class IntentMatcher {
         if (shapeOk) relaxedMatch(p, flow)?.let { slots ->
             val itemMissing = flow.slots.any { it.name == "item" } && cleanSlots(flow, slots)["item"].isNullOrBlank()
             p.address?.let { slots["address"] = it }
-            p.quantity?.let { slots["qty"] = it.toString() }
+            if (!hasNumberValues(flow)) p.quantity?.let { slots["qty"] = it.toString() }
             // Without the main value ("order pizza") it's only a guess: confirm (T13).
             return Candidate(flow, if (itemMissing) 0.7 else RELAXED_SCORE, slots, "template")
         }
@@ -154,7 +155,7 @@ class IntentMatcher {
             else -> score -= 0.2 // "from Domino's" but this flow has no restaurant
         }
         // Quantity and address apply to any ordering flow (set at the cart / address sheet).
-        parsed.quantity?.let { slots["qty"] = it.toString() }
+        if (!hasNumberValues(flow)) parsed.quantity?.let { slots["qty"] = it.toString() }
         parsed.address?.let { slots["address"] = it }
         if (flow.slots.any { it.name == "item" } && slots["item"] != null) score += 0.2
         // Shared non-slot words with any example (weak evidence).
@@ -354,7 +355,7 @@ class IntentMatcher {
                 val slot = Regex("^\\{(\\w+)\\}$").matchEntire(token)?.groupValues?.get(1)
                 if (slot != null) {
                     names += slot
-                    if (slot == "qty") "(\\S+)" else "(.+?)"
+                    if (slot == "qty" || NumberSlots.isNumberSlot(slot)) "(\\S+)" else "(.+?)"
                 } else {
                     Regex.escape(token)
                 }
@@ -363,9 +364,13 @@ class IntentMatcher {
             return runCatching { Regex("^$pattern$") to names.toList() }.getOrNull()
         }
 
-        fun normaliseSlot(name: String, raw: String): String = when (name) {
-            "qty" -> (raw.toIntOrNull() ?: Utterances.numberWords[raw.trim()])?.toString() ?: ""
+        fun normaliseSlot(name: String, raw: String): String = when {
+            name == "qty" -> (raw.toIntOrNull() ?: Utterances.numberWords[raw.trim()])?.toString() ?: ""
+            NumberSlots.isNumberSlot(name) -> NumberSlots.valueOf(raw)?.toString() ?: ""
             else -> raw.trim()
         }
+
+        /** The flow takes number values (n1, n2…): a number said is one of those, never a quantity. */
+        private fun hasNumberValues(flow: Flow) = flow.slots.any { NumberSlots.isNumberSlot(it.name) }
     }
 }

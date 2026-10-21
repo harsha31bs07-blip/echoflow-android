@@ -72,6 +72,25 @@ object SourceSlots {
     fun nameFor(appPackage: String) = if (appPackage in foodApps) "restaurant" else "store"
 }
 
+/** Number values said and then tapped or typed ("seven plus eight" on a calculator): n1, n2, … */
+object NumberSlots {
+    private val name = Regex("^n\\d+$")
+    private val notValues = setOf("a", "an", "single", "couple", "do")
+
+    fun isNumberSlot(slot: String) = name.matches(slot)
+
+    /** "7" or "seven" → 7 (0–9999); null for anything else, and for words like "a" that only count things. */
+    fun valueOf(token: String): Int? = token.trim().let { t ->
+        t.toIntOrNull()?.takeIf { it in 0..9_999 && t.length <= 4 }
+            ?: if (t == "zero") 0 else com.echoflow.core.nlu.Utterances.numberWords[t]?.takeIf { t !in notValues }
+    }
+
+    /** The spoken word for a digit value ("seven" for "7"), or "" if there isn't one. */
+    fun wordFor(digits: String): String =
+        if (digits == "0") "zero" else com.echoflow.core.nlu.Utterances.numberWords.entries
+            .firstOrNull { it.value.toString() == digits && it.key !in notValues }?.key.orEmpty() // English words come first
+}
+
 @Serializable
 sealed class Step {
     /** One-line description for the inspector ("Tap \"ADD\" next to {item}"). */

@@ -1,20 +1,32 @@
-name = "echoflow-relay"
+# The startup build's Gemini/Claude relay. Its own Worker: deploying this never touches the
+# hackathon's Gemini relay (`echoflow-relay`).
+name = "echoflow-ai"
 main = "src/worker.js"
 compatibility_date = "2025-09-01"
 
-# Daily request total (created on first deploy).
-[[kv_namespaces]]
-binding = "COUNTS"
+[vars]
+AI_PROVIDER = "gemini"
+GEMINI_MODEL = "gemini-flash-lite-latest"
+CLAUDE_MODEL = "claude-haiku-5-5"  # legacy /generate default; /match fixes Haiku independently
+AI_ENABLED = "false"  # paid calls on both endpoints are off until explicitly enabled
+MOCK_MODE = "false"   # override locally only; non-loopback mock requests are rejected
+PER_DAY = "900"
+PER_INSTALL_PER_DAY = "25" # shared across /match, recovery and connection tests per UTC day
 
-# Run next to Google's US servers: calls to the Gemini API from some Cloudflare locations are
-# refused with "User location is not supported".
-[placement]
-region = "gcp:us-central1"
+# One coordinator atomically reserves the shared and per-install daily counts.
+# Binding/migration is committed for review only; no namespace has been provisioned here.
+[[durable_objects.bindings]]
+name = "QUOTAS"
+class_name = "DailyQuotas"
+
+[[migrations]]
+tag = "daily-quotas-v1"
+new_sqlite_classes = ["DailyQuotas"]
 
 # Per-network burst limit: 15 AI requests a minute from one IP (no storage used).
 [[ratelimits]]
 name = "PER_NETWORK"
-namespace_id = "1001"
+namespace_id = "2001"
 
   [ratelimits.simple]
   limit = 15

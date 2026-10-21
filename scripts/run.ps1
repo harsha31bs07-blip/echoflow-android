@@ -1,49 +1,51 @@
-# End-to-end device check (debug build): send a command, answer EchoFlow's questions in order,
-# wait for the run to finish and print the run record.
-#   .\scripts\run.ps1 "order paneer tikka" -Answers "yes"
-#   .\scripts\run.ps1 "what happened last time" -NoRun
+# Debug verification: report lifecycle/status metadata without erasing saved data.
+[CmdletBinding(PositionalBinding = $false)]
 param(
-    [Parameter(Mandatory = $true)][string]$Command,
-    [string[]]$Answers = @(),
-    [int]$TimeoutSec = 150,
-    [switch]$NoRun,
-    [switch]$KeepApp
+    [Parameter(Mandatory = $true, Position = 0)][string]$Command,
+    [Parameter(Position = 1)][string[]]$Answers = @(),
+    [Parameter(Position = 2)][ValidateRange(1, 3600)][int]$TimeoutSec = 150,
+    [Parameter(Position = 3)][switch]$NoRun,
+    [Parameter(Position = 4)][switch]$KeepApp,
+    [Parameter(Position = 5)][string]$AdbPath = 'C:\Android\Sdk\platform-tools\adb.exe',
+    [Parameter(Position = 6)][ValidateRange(0, 10000)][int]$PollIntervalMs = 500,
+    [ValidateSet('prism', 'beta')][string]$Edition = 'prism'
 )
-$adb = "C:\Android\Sdk\platform-tools\adb.exe"
-if (-not $KeepApp) { & $adb shell input keyevent KEYCODE_HOME | Out-Null; Start-Sleep 2 }
-& $adb shell run-as com.echoflow rm -r files/runs 2>$null | Out-Null
-& $adb logcat -c
-& $adb shell am broadcast -a com.echoflow.DEBUG_COMMAND --es text "'$($Command -replace "'", "'\''")'" | Out-Null
+. "$PSScriptRoot\device-test.ps1" -Edition $Edition
+Assert-EchoMainDevice $AdbPath
+$appProcessId = Get-EchoProcessId $AdbPath
+$seen = New-Object 'System.Collections.Generic.HashSet[string]'
+$active = New-Object 'System.Collections.Generic.HashSet[string]'
+foreach ($event in @(Get-EchoEvents $AdbPath $appProcessId)) {
+    [void]$seen.Add($event.Key)
+    if ($event.Kind -eq 'start') { [void]$active.Add($event.CommandId) }
+    if ($event.Kind -eq 'end') { [void]$active.Remove($event.CommandId) }
+}
+if ($active.Count -gt 0) { throw 'A command is already in progress; verification did not interrupt it.' }
+if (-not $KeepApp) { Invoke-EchoAdb $AdbPath @('shell','input','keyevent','KEYCODE_HOME') | Out-Null }
+Send-EchoCommand $AdbPath $Command
+$commandId = $null
 $answered = 0
-$seenAsks = 0
-$start = Get-Date
-while (((Get-Date) - $start).TotalSeconds -lt $TimeoutSec) {
-    Start-Sleep 3
-    $log = & $adb logcat -d -s EchoOrchestrator:I
-    $asks = @($log | Select-String -Pattern " ask: ")
-    if ($asks.Count -gt $seenAsks) {
-        $seenAsks = $asks.Count
-        "Q: " + ($asks[-1].Line -replace '^.* ask: ', '')
-        if ($answered -lt $Answers.Count) {
-            Start-Sleep 4
-            "A: " + $Answers[$answered]
-            & $adb shell am broadcast -a com.echoflow.DEBUG_COMMAND --es text "'$($Answers[$answered] -replace "'", "'\''")'" | Out-Null
-            $answered++
+$runStatus = $null
+$clock = [Diagnostics.Stopwatch]::StartNew()
+while ($clock.Elapsed.TotalSeconds -lt $TimeoutSec) {
+    foreach ($event in @(Get-EchoEvents $AdbPath $appProcessId)) {
+        if (-not $seen.Add($event.Key)) { continue }
+        if ($null -eq $commandId -and $event.Kind -eq 'start') { $commandId = $event.CommandId }
+        if ($null -eq $commandId -or $event.CommandId -ne $commandId) { continue }
+        switch ($event.Kind) {
+            'ask' {
+                Write-Output 'EchoFlow requested an answer (text omitted).'
+                if ($answered -lt $Answers.Count) { Send-EchoCommand $AdbPath $Answers[$answered]; $answered++ }
+            }
+            'run' { $runStatus = $event.Status }
+            'end' {
+                if ($runStatus) { Write-Output "Command ended. Run status: $runStatus." }
+                else { Write-Output 'Command ended; no run status recorded.' }
+                return
+            }
         }
     }
-    if ($NoRun) {
-        $says = @($log | Select-String -Pattern " say: ")
-        if ($says.Count -gt 0) { break }
-    } elseif (& $adb shell "run-as com.echoflow ls files/runs 2>/dev/null") { Start-Sleep 1; break }
+    if ($PollIntervalMs -gt 0) { Start-Sleep -Milliseconds $PollIntervalMs }
 }
-"--- says:"
-& $adb logcat -d -s EchoOrchestrator:I | Select-String -Pattern " say: | candidates: " | ForEach-Object { $_.Line -replace '^.*EchoOrchestrator: ', '' }
-if (-not $NoRun) {
-    "--- run:"
-    & $adb shell "run-as com.echoflow sh -c 'cat files/runs/*.json'" | Select-String -Pattern '"status"|"message"|"stoppedAtStep"|"slots"'
-    $json = (& $adb shell "run-as com.echoflow sh -c 'cat files/runs/*.json'") -join "`n"
-    if ($json -match '(?s)"events": \[(.*?)\]') { $Matches[1].Trim() -split "`n" | ForEach-Object { "  event: " + $_.Trim().TrimEnd(',') } }
-}
-& $adb shell am broadcast -a com.echoflow.DEBUG_COMMAND --ez snap true | Out-Null
-Start-Sleep 1
-"--- screen: " + (& $adb shell run-as com.echoflow cat files/debug_snap.txt | Select-Object -First 1)
+Invoke-EchoAdb $AdbPath @('shell','am','broadcast','-a','com.echoflow.DEBUG_COMMAND','-p',$EchoPackage,'--ez','stop','true') | Out-Null
+throw 'Command verification timed out; Stop was requested. Completion was not verified.'

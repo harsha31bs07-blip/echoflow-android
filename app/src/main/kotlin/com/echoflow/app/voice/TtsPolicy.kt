@@ -18,8 +18,8 @@ internal object TtsPolicy {
     const val PITCH = 1.0f
     private val locale = Locale("en", "IN")
 
-    /** What the user said, for logs: the words only in debug builds, a length in release builds. */
-    fun shown(text: String?): String = if (BuildConfig.DEBUG) text.orEmpty() else "<${text?.length ?: 0} chars>"
+    /** Diagnostics retain only length, including in debug builds. */
+    fun shown(text: String?): String = "<${text?.length ?: 0} chars>"
 
     /** Returns whether the engine can speak the requested language. */
     fun configure(tts: TextToSpeech, owner: String): Boolean {

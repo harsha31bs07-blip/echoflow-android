@@ -6,7 +6,7 @@ import com.echoflow.core.model.UiElement
 /**
  * Removes user data from snapshots before they leave memory (fixture dumps, logs, and later
  * LLM prompts). App UI strings are kept so classification still works on the dump.
- *  - editable fields: typed text dropped entirely (hints kept);
+ *  - editable/password fields: text and content descriptions dropped entirely (hints kept);
  *  - digit runs of 4+ masked (phone numbers, card digits, OTPs, order ids);
  *  - email addresses masked.
  */
@@ -23,7 +23,8 @@ object Redactor {
     fun redact(element: UiElement): UiElement =
         element.copy(
             text = if (element.editable || element.password) null else maskText(element.text),
-            contentDescription = maskText(element.contentDescription),
+            // Field descriptions can repeat typed values; pattern masking alone is insufficient.
+            contentDescription = if (element.editable || element.password) null else maskText(element.contentDescription),
             hintText = maskText(element.hintText),
         )
 

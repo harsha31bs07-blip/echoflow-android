@@ -22,6 +22,11 @@ class EchoPrefs(context: Context) {
         get() = sp.getString(KEY_GEMINI, "").orEmpty()
         set(value) = sp.edit().putString(KEY_GEMINI, value.trim()).apply()
 
+    /** Hand-issued bearer token, stored only in MODE_PRIVATE preferences with backups off. */
+    internal var relayInstallToken: String
+        get() = sp.getString(KEY_RELAY_TOKEN, "").orEmpty()
+        set(value) = sp.edit().putString(KEY_RELAY_TOKEN, value.trim()).apply()
+
     /**
      * Siri-style bubble: tucked into a small edge handle when idle, a glow around the screen
      * while busy. Off = the full panel stays on screen.
@@ -59,6 +64,11 @@ class EchoPrefs(context: Context) {
         get() = sp.getBoolean(KEY_HINDI, false)
         set(value) = sp.edit().putBoolean(KEY_HINDI, value).apply()
 
+    /** The user agreed to the in-app disclosure of what the accessibility service reads and does. */
+    var accessibilityDisclosureAccepted: Boolean
+        get() = sp.getBoolean("a11y_disclosure_accepted", false)
+        set(value) = sp.edit().putBoolean("a11y_disclosure_accepted", value).apply()
+
     /** The accessibility service has run at least once (to tell "never set up" from "switched off"). */
     var everConnected: Boolean
         get() = sp.getBoolean(KEY_EVER_CONNECTED, false)
@@ -72,6 +82,7 @@ class EchoPrefs(context: Context) {
         const val KEY_MONITOR = "safety_monitor"
         const val KEY_SPEAK = "speak"
         const val KEY_GEMINI = "gemini_key"
+        const val KEY_RELAY_TOKEN = "relay_install_token"
         const val KEY_MIC_ASKED = "mic_asked"
         const val KEY_MINIMAL = "minimal_bubble"
         const val KEY_HANDLE_RIGHT = "handle_right"

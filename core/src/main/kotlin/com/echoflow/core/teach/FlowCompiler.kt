@@ -3,6 +3,7 @@ package com.echoflow.core.teach
 import com.echoflow.core.flow.ElementDescriptor
 import com.echoflow.core.flow.ElementResolver
 import com.echoflow.core.flow.Flow
+import com.echoflow.core.flow.NumberSlots
 import com.echoflow.core.flow.SlotDef
 import com.echoflow.core.flow.SlotType
 import com.echoflow.core.flow.SourceSlots
@@ -52,16 +53,20 @@ class FlowCompiler {
             !dup
         }
 
-        val slots = extractSlots(teachingUtterance, kept, llmSlots, appPackage)
+        // Numbers the teacher tapped or typed ("seven plus eight" on a calculator) are values, each
+        // its own slot, not a quantity.
+        val numbers = valueNumbers(Utterances.parse(Utterances.stripTeachPrefix(teachingUtterance)).tokens, kept)
+        val slots = extractSlots(teachingUtterance, kept, llmSlots, appPackage, numbers)
         val slotValues = slots.associate { it.name to it.taughtValue }
+        val numberTaps = numberTaps(numbers, kept)
 
         // 1d. Detours: the teacher went somewhere and came back to the same screen.
-        kept = removeDetours(kept, slotValues, dropped)
+        kept = removeDetours(kept, slotValues, dropped, numberTaps)
         // (No "changed nothing" filter: the coarse fingerprint can't see tab switches or list
         // updates, and on device it dropped a needed "Dishes" tab tap. Extra steps are cheaper.)
 
-        val steps = addToCartFromCommand(teachingUtterance, markFirstResult(teachingUtterance, buildSteps(appPackage, appLabel, kept, slotValues)))
-        val template = template(teachingUtterance, slots)
+        val steps = addToCartFromCommand(teachingUtterance, markFirstResult(teachingUtterance, buildSteps(appPackage, appLabel, kept, slotValues, numberTaps)))
+        val template = template(teachingUtterance, slots, numbers)
         val flow = Flow(
             id = id,
             name = template,
@@ -128,15 +133,53 @@ class FlowCompiler {
     private fun sameField(a: ElementDescriptor, b: ElementDescriptor) =
         a.viewId == b.viewId && a.className == b.className && a.contentDescription == b.contentDescription
 
-    private fun removeDetours(actions: List<RawAction>, slots: Map<String, String>, dropped: MutableList<String>): List<RawAction> {
+    /** A spoken number value: its token position, the slot it fills and its digits. */
+    private data class ValueNumber(val token: Int, val slot: String, val digits: String)
+
+    /** Whether the teacher tapped or typed this number: a key, a dial value, a typed amount. */
+    private fun showsNumber(a: RawAction, digits: String, word: String): Boolean {
+        val shown = TextNormalizer.normalize(if (a.kind == RawKind.TYPE) a.typed else a.label ?: a.target.contentDescription)
+        return shown == digits || shown == word
+    }
+
+    private fun valueNumbers(tokens: List<String>, actions: List<RawAction>): List<ValueNumber> =
+        tokens.mapIndexedNotNull { i, t ->
+            val n = NumberSlots.valueOf(t) ?: return@mapIndexedNotNull null
+            if (actions.any { showsNumber(it, n.toString(), t) }) i to n.toString() else null
+        }.mapIndexed { k, (i, digits) -> ValueNumber(i, "n${k + 1}", digits) }
+
+    /** Which tap shows each number value, in the order they were said and tapped. */
+    private fun numberTaps(numbers: List<ValueNumber>, actions: List<RawAction>): Map<RawAction, String> {
+        val out = java.util.IdentityHashMap<RawAction, String>()
+        var from = 0
+        for (v in numbers) {
+            val word = NumberSlots.wordFor(v.digits)
+            val k =(from until actions.size).firstOrNull { i -> actions[i].kind == RawKind.TAP && showsNumber(actions[i], v.digits, word) }
+                ?: continue // typed instead: TypeText binds it by value
+            out[actions[k]] = v.slot
+            from = k + 1
+        }
+        return out
+    }
+
+    private fun removeDetours(
+        actions: List<RawAction>,
+        slots: Map<String, String>,
+        dropped: MutableList<String>,
+        numberTaps: Map<RawAction, String> = emptyMap(),
+    ): List<RawAction> {
         val result = actions.toMutableList()
         var k = 1
         while (k < result.size) {
             val start = (0 until k).firstOrNull { i -> result[i].preFingerprint == result[k].preFingerprint }
             if (start != null && result[k].kind == RawKind.TAP) {
                 val span = result.subList(start, k)
-                val meaningful = span.any { it.kind == RawKind.TYPE || isStepper(it) || mentions(it, slots) != null }
-                if (!meaningful && span.isNotEmpty()) {
+                val meaningful = span.any { it.kind == RawKind.TYPE || isStepper(it) || it in numberTaps || mentions(it, slots).isNotEmpty() }
+                // Only a trip away and back is a detour. Taps that never left the screen
+                // (calculator keys, switches, tabs) are the task itself.
+                val home = result[k].preFingerprint
+                val leftScreen = span.any { it.preFingerprint != home || (it.postFingerprint != null && it.postFingerprint != home) }
+                if (!meaningful && leftScreen && span.isNotEmpty()) {
                     span.forEach { dropped += "detour via \"${it.target.display}\"" }
                     span.clear()
                     k = start + 1
@@ -148,7 +191,13 @@ class FlowCompiler {
         return result
     }
 
-    private fun buildSteps(appPackage: String, appLabel: String?, actions: List<RawAction>, slots: Map<String, String>): List<Step> {
+    private fun buildSteps(
+        appPackage: String,
+        appLabel: String?,
+        actions: List<RawAction>,
+        slots: Map<String, String>,
+        numberTaps: Map<RawAction, String> = emptyMap(),
+    ): List<Step> {
         val steps = mutableListOf<Step>(Step.LaunchApp(appPackage, appLabel))
         val qty = slots["qty"]?.toIntOrNull()
         var i = 0
@@ -162,12 +211,24 @@ class FlowCompiler {
                     i++
                 }
                 RawKind.TAP -> {
+                    val number = numberTaps[a]
+                    if (number != null) {
+                        // The key is found by the value it shows, not by its id or place ("btn_07").
+                        steps += Step.Tap(a.target.copy(text = "{$number}", contentDescription = null, viewId = null, context = emptyList()), number, a.activity)
+                        i++
+                        continue
+                    }
                     var run = 1
                     while (i + run < actions.size && actions[i + run].kind == RawKind.TAP && actions[i + run].target == a.target) run++
                     if (isStepper(a) && qty != null) {
                         steps += Step.RepeatTap(a.target, "qty", offset = qty - run, activity = a.activity)
                     } else {
-                        val slot = mentions(a, slots)
+                        // A value typed later in the lesson isn't chosen by this earlier tap: the search
+                        // bar just happened to show it (Domino's rotates "Search for Garlic Bread").
+                        // (Then the next slot it mentions: a restaurant card can also name the dish.)
+                        val slot = mentions(a, slots).firstOrNull { s ->
+                            actions.drop(i + run).none { it.kind == RawKind.TYPE && sameValue(it.typed.orEmpty(), slots.getValue(s)) }
+                        }
                         val target = if (slot != null) templated(a.target, slot, slots.getValue(slot)) else a.target
                         repeat(run) { steps += Step.Tap(target, slot, a.activity) }
                     }
@@ -178,11 +239,11 @@ class FlowCompiler {
         return steps
     }
 
-    /** Which slot's value appears on the tapped element or its row, if any (not qty). */
-    private fun mentions(a: RawAction, slots: Map<String, String>): String? =
-        slots.entries.filter { it.key != "qty" }
-            .firstOrNull { (_, v) -> ElementResolver.valueMatch(v, a.label ?: a.target.contentDescription, a.target.context) > 0.0 }
-            ?.key
+    /** The slots whose value appears on the tapped element or its row, in slot order (not qty or a number value). */
+    private fun mentions(a: RawAction, slots: Map<String, String>): List<String> =
+        slots.entries.filter { it.key != "qty" && !NumberSlots.isNumberSlot(it.key) }
+            .filter { (_, v) -> ElementResolver.valueMatch(v, a.label ?: a.target.contentDescription, a.target.context) > 0.0 }
+            .map { it.key }
 
     private fun templated(d: ElementDescriptor, slot: String, value: String): ElementDescriptor {
         fun t(s: String?) = s?.let {
@@ -194,14 +255,20 @@ class FlowCompiler {
         return d.copy(text = t(d.text), contentDescription = t(d.contentDescription), context = d.context.map { t(it)!! })
     }
 
-    private fun extractSlots(utterance: String, actions: List<RawAction>, llm: Map<String, String>, appPackage: String): List<SlotDef> {
+    private fun extractSlots(
+        utterance: String,
+        actions: List<RawAction>,
+        llm: Map<String, String>,
+        appPackage: String,
+        numbers: List<ValueNumber> = emptyList(),
+    ): List<SlotDef> {
         val parsed = Utterances.parse(Utterances.stripTeachPrefix(utterance))
         val typed = actions.filter { it.kind == RawKind.TYPE }.mapNotNull { it.typed }
         val slots = mutableListOf<SlotDef>()
         // "from Domino's": its own slot, so the restaurant search isn't mistaken for the item.
         val sourceName = SourceSlots.nameFor(appPackage)
         val source = (llm[sourceName] ?: parsed.source)?.let { spoken -> typedPart(spoken, typed) ?: spoken }
-        val itemTyped = typed.filter { t -> source == null || !sameValue(t, source) }
+        val itemTyped = typed.filter { t -> (source == null || !sameValue(t, source)) && numbers.none { sameValue(t, it.digits) } }
         val spokenItemMatch = if (llm["item"] == null && parsed.item != null) {
             closeTypedPart(parsed.item, itemTyped, allowFusedArticle = true)
         } else null
@@ -210,7 +277,13 @@ class FlowCompiler {
                 .firstOrNull { t -> parsed.item != null && (sameValue(t, parsed.item) || contains(parsed.item, t) || contains(t, parsed.item)) }
                 ?.let { t -> if (contains(parsed.item!!, t)) t else parsed.item }
             ?: spokenItemMatch?.typed
-            ?: parsed.item
+            ?: parsed.item?.takeIf { spoken ->
+                // With number values ("calculate seven plus eight") the leftover words are the
+                // command, not an item, unless the teacher typed or tapped them.
+                numbers.isEmpty() || actions.any { a ->
+                    a.kind == RawKind.TAP && ElementResolver.valueMatch(spoken, a.label ?: a.target.contentDescription, a.target.context) > 0.0
+                }
+            }
         item?.let { v ->
             val norm = TextNormalizer.normalize(v)
             val spoken = parsed.item
@@ -227,7 +300,13 @@ class FlowCompiler {
             slots += SlotDef("item", SlotType.TEXT, value, qualifiers)
         }
         source?.let { slots += SlotDef(sourceName, SlotType.TEXT, TextNormalizer.normalize(it)) }
-        (llm["qty"]?.toIntOrNull() ?: parsed.quantity)?.let { slots += SlotDef("qty", SlotType.NUMBER, it.toString()) }
+        // A quantity counts things ("order two garlic bread"). Not when the numbers are values the
+        // teacher entered, nor when several numbers are said ("17 plus 25", "7 30").
+        val saidNumbers = parsed.tokens.count { NumberSlots.valueOf(it) != null }
+        if (numbers.isEmpty() && saidNumbers <= 1) {
+            (llm["qty"]?.toIntOrNull() ?: parsed.quantity)?.let { slots += SlotDef("qty", SlotType.NUMBER, it.toString()) }
+        }
+        numbers.forEach { slots += SlotDef(it.slot, SlotType.NUMBER, it.digits) }
         (llm["address"] ?: parsed.address)?.let { slots += SlotDef("address", SlotType.TEXT, it) }
         return slots
     }
@@ -322,9 +401,10 @@ class FlowCompiler {
         return best.joinToString(" ") to words.filter { it !in best }
     }
 
-    private fun template(utterance: String, slots: List<SlotDef>): String {
+    private fun template(utterance: String, slots: List<SlotDef>, numbers: List<ValueNumber> = emptyList()): String {
         val parsed = Utterances.parse(Utterances.stripTeachPrefix(utterance))
-        var t = parsed.tokens.joinToString(" ")
+        val numberAt = numbers.associate { it.token to it.slot }
+        var t = parsed.tokens.mapIndexed { i, w -> numberAt[i]?.let { "{$it}" } ?: w }.joinToString(" ")
         slots.firstOrNull { it.name == "address" }?.let { t = replaceIgnoringCase(t, it.taughtValue, "{address}") }
         // The whole spoken source phrase, even if only part of it was typed.
         slots.firstOrNull { it.name in SourceSlots.names }?.let { s ->
@@ -336,7 +416,9 @@ class FlowCompiler {
             val spoken = parsed.item?.let { closeTypedPart(it, listOf(s.taughtValue), allowFusedArticle = true) }
             t = replaceIgnoringCase(t, spoken?.words?.joinToString(" ") ?: s.taughtValue, "{item}")
         }
-        parsed.quantityToken?.let { q -> t = t.split(' ').joinToString(" ") { if (it == q) "{qty}" else it } }
+        if (slots.any { it.name == "qty" }) {
+            parsed.quantityToken?.let { q -> t = t.split(' ').joinToString(" ") { if (it == q) "{qty}" else it } }
+        }
         return t
     }
 

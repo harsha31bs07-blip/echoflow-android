@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.graphics.Rect
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import com.echoflow.app.llm.CommandScreenCapture
 import com.echoflow.core.model.Bounds
 import com.echoflow.core.model.CaptureDiagnostics
 import com.echoflow.core.model.ScreenSnapshot
@@ -27,6 +28,25 @@ class SnapshotCapturer(private val service: AccessibilityService) {
         val withheldAt = ArrayList<String>()
         var truncated = false
     }
+
+    // Own UI text is deliberately excluded from snapshots. Command entry needs only fresh
+    // window evidence; it must never treat a missing external capture as proof of our screen.
+    internal fun captureCommand(activityName: String?): CommandScreenCapture? = runCatching {
+        val rootPackage = service.rootInActiveWindow?.packageName?.toString()?.takeIf { it.isNotBlank() }
+            ?: return@runCatching null
+        if (rootPackage == ownPackage) {
+            val metadata = service.windows.map { window ->
+                WindowInfo(
+                    id = window.id, type = mapType(window.type), packageName = window.root?.packageName?.toString(),
+                    isActive = window.isActive, isFocused = window.isFocused,
+                )
+            }
+            CommandScreenCapture.mainActivity(rootPackage, ownPackage, metadata)
+        } else {
+            val snapshot = capture(activityName, "command")?.snapshot ?: return@runCatching null
+            CommandScreenCapture.External(snapshot).takeIf { snapshot.packageName == rootPackage }
+        }
+    }.getOrNull()
 
     /**
      * Returns null when no application window content is available yet (transient during transitions).

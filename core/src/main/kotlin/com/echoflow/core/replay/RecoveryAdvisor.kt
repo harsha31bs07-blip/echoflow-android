@@ -80,7 +80,9 @@ sealed interface RecoveryAdvice {
 object RecoveryPrompt {
     const val MAX_ITEMS = 80
     private const val MAX_LABEL = 80
-    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+    private val json = Json { ignoreUnknownKeys = true }
+    // Numeric accessors also accept spellings outside JSON number syntax.
+    private val jsonNumber = Regex("-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
 
     /** The redacted screen: visible elements that say something or can be used. */
     fun screenItems(snapshot: ScreenSnapshot): List<ScreenItem> {
@@ -162,8 +164,13 @@ object RecoveryPrompt {
         val id = o["id"]?.jsonPrimitive?.intOrNull
         when (str("action").lowercase()) {
             "dismiss" -> id?.takeIf { it in validIds }?.let { RecoveryAdvice.Dismiss(it, reason) }
-            "target" -> id?.takeIf { it in validIds }?.let {
-                RecoveryAdvice.Target(it, (o["confidence"]?.jsonPrimitive?.doubleOrNull ?: 0.0).coerceIn(0.0, 1.0), reason)
+            "target" -> {
+                val confidence = o["confidence"]?.jsonPrimitive
+                    ?.takeIf { !it.isString && jsonNumber.matches(it.content) }
+                    ?.doubleOrNull
+                if (id != null && id in validIds && confidence != null &&
+                    confidence.isFinite() && confidence in 0.0..1.0
+                ) RecoveryAdvice.Target(id, confidence, reason) else null
             }
             "back" -> RecoveryAdvice.Back(reason)
             "scroll" -> RecoveryAdvice.Scroll(reason)

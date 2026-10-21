@@ -13,23 +13,46 @@ import android.view.Gravity
 import android.view.View
 import android.widget.LinearLayout
 import com.echoflow.app.EchoRuntime
+import com.echoflow.app.store.StorageException
 import com.echoflow.core.flow.Flow
 import com.echoflow.core.flow.SlotDef
 import com.echoflow.core.flow.Step
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.util.Date
 
 /** Shows a saved flow: what it answers to, its changeable values, and every step (T1). */
 class FlowInspectorActivity : Activity() {
     private lateinit var kit: Kit
+    private val scope = MainScope()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         EchoRuntime.init(this)
         val id = intent.getStringExtra(EXTRA_ID) ?: return finish()
-        val flow = EchoRuntime.orchestrator.flows.get(id) ?: return finish()
         kit = Kit(this)
+        setContentView(kit.screen(this, kit.column(16, 16).apply { addView(kit.caption("Loading saved lesson…")) }))
+        scope.launch {
+            try {
+                val flow = EchoRuntime.orchestrator.flows.get(id) ?: return@launch finish()
+                showFlow(flow)
+            } catch (e: StorageException) {
+                setContentView(kit.screen(this@FlowInspectorActivity, kit.column(16, 16).apply {
+                    addView(kit.caption(requireNotNull(e.message)))
+                    addView(kit.secondaryButton("Back") { finish() })
+                }))
+            }
+        }
+    }
 
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    private fun showFlow(flow: Flow) {
         val title = readableTitle(flow)
         val root = kit.column(0, 0)
         root.addView(kit.header(title, subtitle(flow), onBack = { finish() }))
@@ -269,19 +292,28 @@ class FlowInspectorActivity : Activity() {
             }.apply { contentDescription = "Try it now: $example" })
         }
         col.addView(kit.secondaryButton("Technical details") {
-            AlertDialog.Builder(this)
-                .setTitle("Technical details")
-                .setMessage(EchoRuntime.orchestrator.flows.rawJson(flow.id))
-                .setPositiveButton("Close", null)
-                .show()
+            scope.launch {
+                try {
+                    showMessage("Technical details", EchoRuntime.orchestrator.flows.rawJson(flow.id) ?: "This lesson is no longer saved.")
+                } catch (e: StorageException) { showMessage("Saved lesson", requireNotNull(e.message)) }
+            }
         })
         col.addView(kit.secondaryButton("Delete this flow", Palette.RED) {
             AlertDialog.Builder(this)
                 .setMessage("Delete “$title”? EchoFlow will forget how to do it.")
-                .setPositiveButton("Delete") { _, _ -> EchoRuntime.orchestrator.flows.delete(flow.id); finish() }
+                .setPositiveButton("Delete") { _, _ ->
+                    scope.launch {
+                        try { EchoRuntime.orchestrator.flows.delete(flow.id); finish() }
+                        catch (e: StorageException) { showMessage("Saved lesson", requireNotNull(e.message)) }
+                    }
+                }
                 .setNegativeButton("Cancel", null)
                 .show()
         })
+    }
+
+    private fun showMessage(title: String, message: String) {
+        AlertDialog.Builder(this).setTitle(title).setMessage(message).setPositiveButton("Close", null).show()
     }
 
     private fun cardTitle(s: String) = kit.text(s, 18f, bold = true).apply { setPadding(0, 0, 0, kit.dp(8)) }

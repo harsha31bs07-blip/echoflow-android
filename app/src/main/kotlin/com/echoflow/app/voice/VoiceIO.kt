@@ -16,6 +16,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
@@ -153,9 +155,14 @@ class VoiceIO(context: Context) {
             if (source == null) "microphone elapsedRealtimeMs=${SystemClock.elapsedRealtime()}" else
                 "supplied_audio sourceId=${source.id} bytes=${source.bytes} sampleRate=16000 " +
                     "channels=1 encoding=PCM_16BIT elapsedRealtimeMs=${SystemClock.elapsedRealtime()}")
+        // The recognizer can still report "ready" after this session was cancelled (seen on a
+        // Galaxy S24 FE, Android 16). Showing the panel then would leave it stuck, because the
+        // cancelled session has already sent its Ended.
+        fun live() = !result.isCompleted && waiting === result
         r.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
-                Log.i(TtsPolicy.TAG, "asr event=ready session=$session ${summary()}")
+                Log.i(TtsPolicy.TAG, "asr event=ready session=$session live=${live()} ${summary()}")
+                if (!live()) return
                 onStatus("Listening…")
                 onSpeechUi(SpeechUi.Ready)
             }
@@ -168,11 +175,12 @@ class VoiceIO(context: Context) {
                     rmsSamples++
                     peakRms = maxOf(peakRms, rmsdB)
                 }
-                onSpeechUi(SpeechUi.Level(((rmsdB + 2f) / 12f).coerceIn(0f, 1f)))
+                if (live()) onSpeechUi(SpeechUi.Level(((rmsdB + 2f) / 12f).coerceIn(0f, 1f)))
             }
             override fun onBufferReceived(buffer: ByteArray?) = Unit
             override fun onEndOfSpeech() {
                 Log.i(TtsPolicy.TAG, "asr event=end_speech session=$session ${summary()}")
+                if (!live()) return
                 onStatus("Thinking…")
                 onSpeechUi(SpeechUi.Thinking)
             }
@@ -252,6 +260,12 @@ class VoiceIO(context: Context) {
         } finally {
             source?.close("listen_finished")
             if (activeSpeechSource === source) activeSpeechSource = null
+            if (!currentCoroutineContext().isActive && waiting === result) {
+                waiting = null
+                result.cancel()
+                r.cancel()
+                onSpeechUi(SpeechUi.Ended(null))
+            }
         }
         if (!result.isCompleted) {
             Log.w(TtsPolicy.TAG, "asr event=await_timeout session=$session ${summary()}")
@@ -273,13 +287,17 @@ class VoiceIO(context: Context) {
         private set
 
     /** Stops listening now; the waiting listen() returns null straight away. */
-    fun cancelListening() = main.post {
-        Log.i(TtsPolicy.TAG, "asr event=cancel_requested active=${waiting?.isActive == true}")
-        if (waiting?.isActive == true) lastCancelled = true
-        activeSpeechSource?.close("cancel_requested")
-        activeSpeechSource = null
-        recognizer?.cancel()
-        waiting?.complete(null)
+    fun cancelListening() {
+        val cancel = Runnable {
+            Log.i(TtsPolicy.TAG, "asr event=cancel_requested active=${waiting?.isActive == true}")
+            if (waiting?.isActive == true) lastCancelled = true
+            activeSpeechSource?.close("cancel_requested")
+            activeSpeechSource = null
+            recognizer?.cancel()
+            waiting?.complete(null)
+        }
+        // A queued Stop must not cancel a new recognizer session started on the main thread.
+        if (Looper.myLooper() == main.looper) cancel.run() else main.post(cancel)
     }
 
     fun shutdown() {

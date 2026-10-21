@@ -26,10 +26,30 @@ object RelayHitTest {
 
         // A native button is an explicit action target. Other branches can appear before
         // or after a fixed footer in accessibility order, independently of drawing order.
-        // Without a native button, retain the most precise semantic hit rather than
-        // treating traversal order as elevation.
+        // Without one, the smallest clickable under the finger is the target: a floating
+        // "View Cart" bar is smaller than the list card behind it, even when one of that
+        // card's labels (a price) is smaller than the bar's. Traversal order isn't elevation.
+        // Fixed controls float above list content scrolling under them, so a control outside
+        // every scrollable beats a list item it doesn't contain (a product image in an upsell
+        // row behind "View Cart"). Only one drawn after the list (on top of it), and smaller than
+        // most of the window: a bottom sheet's full-window "touch outside" sits behind the sheet.
+        val clickables = frontHits.filter { it.clickable }
+        val ancestors = clickables.associate { c ->
+            c.index to generateSequence(snapshot.elements.getOrNull(c.parent)) { snapshot.elements.getOrNull(it.parent) }.toList()
+        }
+        val window = snapshot.screenWidth.toLong() * snapshot.screenHeight
+        val fixed = clickables.filter { c ->
+            ancestors.getValue(c.index).none { it.scrollable } && (window <= 0 || c.bounds.area < window * 0.4)
+        }
+        val covered = clickables.filter { c ->
+            val anc = ancestors.getValue(c.index)
+            val list = anc.firstOrNull { it.scrollable } ?: return@filter false
+            fixed.any { f -> f.index > list.index && anc.none { it.index == f.index } }
+        }.toSet()
         val control = frontHits.filter { it.clickable && it.simpleClassName.endsWith("Button") }
             .maxByOrNull { it.index }
+            ?: (clickables - covered).minWithOrNull(compareBy<UiElement> { it.bounds.area }
+                .thenByDescending { it.index })
             ?: return frontHits.minWithOrNull(compareBy<UiElement> { it.bounds.area }
                 .thenByDescending { it.index })?.let {
                 RelayHit(it.index, Descriptors.clickableFor(snapshot, it.index))

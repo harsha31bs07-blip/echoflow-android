@@ -55,6 +55,7 @@ private class FakePhone(
     }
 
     override fun current() = snap
+    override suspend fun captureForAi() = snap
     override suspend fun awaitNewerThan(snapshotId: Long, timeoutMs: Long) = snap.takeIf { it.id > snapshotId }
     override suspend fun awaitSettled(afterId: Long, timeoutMs: Long): ScreenSnapshot { settleCalls++; clock += 500; return snap }
     override suspend fun perform(action: PlannedAction, context: GateContext) = gateway.perform(action, context)
@@ -1005,6 +1006,33 @@ class ReplayEngineTest {
         assertEquals(listOf("brik oven"), p.typed)
     }
 
+    @Test fun `a spoken address answer in a sentence picks the one saved address it names`() = runTest {
+        val sheet: (Long) -> ScreenSnapshot = { id ->
+            screen(pkg, id) {
+                text("Select a saved address")
+                for ((name, top) in listOf("Home" to 120, "Work" to 640)) {
+                    val row = node("android.widget.LinearLayout", label = name, clickable = true,
+                        bounds = com.echoflow.core.model.Bounds(0, top, 1080, top + 480))
+                    text(name, row)
+                    text("12 Sample Street, Example Layout, Bengaluru 560001", row)
+                }
+            }
+        }
+        fun phone(answer: String) = FakePhone(screens + mapOf("sheet" to sheet, "delivery" to deliveryPage()),
+            mapOf(("sheet" to "Home") to "delivery", ("delivery" to "Double tap to open search page") to "search"), "sheet")
+            .also { it.answers.addLast(answer) }
+        val p = phone("home, please")
+        val r = ReplayEngine(p, p.guard).run(restaurantSearchFlow(), mapOf("restaurant" to "brik oven"))
+        assertEquals(RunStatus.COMPLETED, r.status, r.toString())
+        assertEquals(listOf("Home", "Double tap to open search page"), p.clicked)
+        // Naming both, or neither, or "not home", is still not an answer.
+        for (unclear in listOf("home or work", "yes please", "not home")) {
+            val q = phone(unclear)
+            assertEquals(RunStatus.HALTED, ReplayEngine(q, q.guard).run(restaurantSearchFlow(), mapOf("restaurant" to "brik oven")).status)
+            assertTrue(q.clicked.isEmpty(), q.clicked.toString())
+        }
+    }
+
     @Test fun `initial restaurant search returns only to Home and ignores an offscreen previous search bar`() = runTest {
         val p = FakePhone(screens + mapOf("home" to deliveryPage(search = false, staleSearch = true), "delivery" to deliveryPage()),
             mapOf(("home" to "Home") to "delivery", ("delivery" to "Double tap to open search page") to "search"), "home")
@@ -1163,6 +1191,64 @@ class ReplayEngineTest {
         assertTrue(p.actions.filterIsInstance<PlannedAction.Click>().none { it.gesture })
     }
 
+    @Test fun `a menu Search beside the restaurant name is not retried as a source row`() = runTest {
+        // Zomato: the taught menu "Search" sat under the restaurant heading, so it carries the
+        // restaurant slot; the menu search it opens shows "Search in <restaurant>".
+        val menu: (Long) -> ScreenSnapshot = { id ->
+            screen(pkg, id) { val header = container(); text("Brik Oven", header); button("Search", header) }
+        }
+        val menuSearch: (Long) -> ScreenSnapshot = { id ->
+            screen(pkg, id) {
+                node("android.view.View", label = "Search in Brik Oven", clickable = true,
+                    bounds = com.echoflow.core.model.Bounds(36, 120, 1044, 240))
+                edit(hint = "Search in Brik Oven")
+            }
+        }
+        val taught = flow().copy(
+            slots = flow().slots + SlotDef("restaurant", SlotType.TEXT, "brik oven"),
+            steps = listOf(
+                Step.Tap(Descriptors.describe(menu(1), 2).copy(context = listOf("{restaurant}")), slot = "restaurant"),
+                Step.TypeText(Descriptors.describe(menuSearch(1), 1), slot = "item"),
+            ),
+        )
+        val p = FakePhone(screens + mapOf("menu" to menu, "menuSearch" to menuSearch), mapOf(("menu" to "Search") to "menuSearch"), "menu")
+        val r = ReplayEngine(p, p.guard).run(taught, mapOf("restaurant" to "brik oven", "item" to "margherita"))
+        assertEquals(RunStatus.COMPLETED, r.status, r.toString())
+        assertEquals(listOf("Search"), p.clicked)
+        assertEquals(listOf("margherita"), p.typed)
+        assertTrue(r.events.none { it.startsWith("source result didn't open") }, r.events.toString())
+    }
+
+    @Test fun `a suggestion that opens the restaurant directly skips the taught results card`() = runTest {
+        // Taught: suggestion → results card → menu Search. This time the suggestion opened the
+        // menu itself; the name in the menu's heading must not be tapped as the "card".
+        val menu: (Long) -> ScreenSnapshot = { id ->
+            screen(pkg, id) {
+                val header = container(); text("Brik Oven", header)
+                add { com.echoflow.core.model.UiElement(it, header, 1, packageName = pkg, className = "android.widget.Button",
+                    viewId = "$pkg:id/subtitle1", text = "Search", clickable = true, bounds = com.echoflow.core.model.Bounds(600, 300, 900, 380)) }
+            }
+        }
+        val menuSearch: (Long) -> ScreenSnapshot = { id -> screen(pkg, id) { edit(hint = "Search in Brik Oven") } }
+        val card = Descriptors.describe(sourceResults(1), 2).copy(text = "{restaurant}", context = listOf("For you", "35-40 mins"))
+        val taught = flow().copy(
+            slots = flow().slots + SlotDef("restaurant", SlotType.TEXT, "brik oven"),
+            steps = listOf(
+                Step.Tap(Descriptors.describe(sourceResults(1), 2).copy(text = "{restaurant}"), slot = "restaurant"),
+                Step.Tap(card, slot = "restaurant"),
+                Step.Tap(Descriptors.describe(menu(1), 2).copy(context = listOf("{restaurant}")), slot = "restaurant"),
+                Step.TypeText(Descriptors.describe(menuSearch(1), 0), slot = "item"),
+            ),
+        )
+        val p = FakePhone(screens + mapOf("results" to sourceResults, "menu" to menu, "menuSearch" to menuSearch),
+            mapOf(("results" to "Brik Oven") to "menu", ("menu" to "Search") to "menuSearch"), "results")
+        val r = ReplayEngine(p, p.guard).run(taught, mapOf("restaurant" to "brik oven", "item" to "margherita"))
+        assertEquals(RunStatus.COMPLETED, r.status, r.toString())
+        assertEquals(listOf("Brik Oven", "Search"), p.clicked)
+        assertEquals(listOf("margherita"), p.typed)
+        assertTrue(r.events.any { it == "brik oven was already open" }, r.events.toString())
+    }
+
     @Test fun `a source row that ignores both clicks halts after one retry without scrolling or AI`() = runTest {
         val p = FakePhone(screens + ("results" to sourceResults), emptyMap(), "results")
         var adviceCalls = 0
@@ -1238,5 +1324,204 @@ class ReplayEngineTest {
         assertEquals(1, r.stoppedAtStep)
         assertEquals(listOf("Brik Oven", "Brik Oven"), p.clicked)
         assertTrue(r.message.contains("single retry"), r.message)
+    }
+
+    // ---- Enter is pressed only in search boxes: in a chat or compose box it could send the text ----
+
+    private fun typingFlow(field: (Long) -> ScreenSnapshot, appPkg: String, template: String = "type {item}"): Pair<Flow, FakePhone> {
+        val f = Flow(
+            "type", template, appPkg, "App", template, listOf(template.replace("{item}", "hello")),
+            listOf(SlotDef("item", SlotType.TEXT, "hello")),
+            listOf(Step.LaunchApp(appPkg, "App"), Step.TypeText(Descriptors.describe(field(1), 0), slot = "item")),
+        )
+        val p = FakePhone(mapOf("home" to field, "results" to field), emptyMap(), "home")
+        return f to p
+    }
+
+    @Test fun `a lesson that ends typing into a chat box never presses enter`() = runTest {
+        val chat: (Long) -> ScreenSnapshot = { id ->
+            screen("com.whatsapp", id) {
+                edit(hint = "Message", inputType = com.echoflow.core.model.InputTypes.TYPE_CLASS_TEXT or
+                    com.echoflow.core.model.InputTypes.TYPE_TEXT_FLAG_MULTI_LINE, viewId = "com.whatsapp:id/entry")
+            }
+        }
+        val (f, p) = typingFlow(chat, "com.whatsapp")
+        ReplayEngine(p, p.guard).run(f, mapOf("item" to "running late"))
+        assertEquals(listOf("running late"), p.typed)
+        assertTrue(p.actions.none { it is PlannedAction.ImeEnter }, p.actions.toString())
+    }
+
+    @Test fun `a single-line comment or note field without search evidence is not submitted either`() = runTest {
+        for (hint in listOf("Add a comment…", "Write a note", "Name")) {
+            val field: (Long) -> ScreenSnapshot = { id -> screen("com.example.app", id) { edit(hint = hint) } }
+            val (f, p) = typingFlow(field, "com.example.app")
+            ReplayEngine(p, p.guard).run(f, mapOf("item" to "hello"))
+            assertTrue(p.actions.none { it is PlannedAction.ImeEnter }, "$hint: ${p.actions}")
+        }
+    }
+
+    @Test fun `a lesson that ends typing a search still presses enter`() = runTest {
+        for ((hint, id) in listOf("Search YouTube" to null, null to "com.app:id/search_src_text", "Find a place" to null)) {
+            val field: (Long) -> ScreenSnapshot = { sid -> screen("com.example.app", sid) { edit(hint = hint, viewId = id) } }
+            val (f, p) = typingFlow(field, "com.example.app")
+            ReplayEngine(p, p.guard).run(f, mapOf("item" to "lofi music"))
+            assertTrue(p.actions.any { it is PlannedAction.ImeEnter }, "$hint/$id: ${p.actions}")
+        }
+    }
+
+    // ---- Number values: "calculate seven plus eight" taught once, replayed with other numbers ----
+
+    private val calcPkg = "com.sec.android.app.popupcalculator"
+    private val calculator: (Long) -> ScreenSnapshot = { id ->
+        screen(calcPkg, id) {
+            text("Calculator")
+            val keys = listOf("7", "8", "9", "4", "5", "6", "1", "2", "3", "0")
+            keys.forEachIndexed { k, d ->
+                add {
+                    com.echoflow.core.model.UiElement(
+                        it, -1, 1, className = "android.widget.Button", packageName = calcPkg, text = d,
+                        viewId = "$calcPkg:id/calc_keypad_btn_0$d", clickable = true,
+                        bounds = com.echoflow.core.model.Bounds(270 * (k % 3), 1200 + 200 * (k / 3), 270 * (k % 3) + 260, 1390 + 200 * (k / 3)),
+                    )
+                }
+            }
+            add {
+                com.echoflow.core.model.UiElement(
+                    it, -1, 1, className = "android.widget.Button", packageName = calcPkg, contentDescription = "Plus",
+                    viewId = "$calcPkg:id/calc_keypad_btn_add", clickable = true, bounds = com.echoflow.core.model.Bounds(810, 1400, 1070, 1590),
+                )
+            }
+            add {
+                com.echoflow.core.model.UiElement(
+                    it, -1, 1, className = "android.widget.Button", packageName = calcPkg, contentDescription = "Equal",
+                    viewId = "$calcPkg:id/calc_keypad_btn_equal", clickable = true, bounds = com.echoflow.core.model.Bounds(810, 2000, 1070, 2190),
+                )
+            }
+        }
+    }
+
+    private fun calcLesson(utterance: String, keys: List<String>): Flow {
+        val s = calculator(1)
+        val actions = keys.mapIndexed { i, k ->
+            com.echoflow.core.teach.Fingerprints.tap(s, s.elements.first { it.label == k }.index, i * 1_000L)
+        }
+        return com.echoflow.core.teach.FlowCompiler().compile("calc", utterance, actions, appLabel = "Calculator").flow
+    }
+
+    @Test fun `numbers the teacher tapped become values, not a quantity`() {
+        val f = calcLesson("calculate seven plus eight", listOf("7", "Plus", "8", "Equal"))
+        assertEquals("calculate {n1} plus {n2}", f.template)
+        assertEquals(listOf("n1" to "7", "n2" to "8"), f.slots.map { it.name to it.taughtValue })
+        assertTrue(f.steps.none { it is Step.RepeatTap }, f.steps.toString())
+        val m = com.echoflow.core.nlu.IntentMatcher().match("calculate three plus five", listOf(f)).first()
+        assertEquals(mapOf("n1" to "3", "n2" to "5"), m.slots)
+        assertTrue(m.score >= 0.9, m.toString())
+    }
+
+    @Test fun `a number lesson replays with the new numbers on keys found by their value`() = runTest {
+        val f = calcLesson("calculate 7 plus 8", listOf("7", "Plus", "8", "Equal"))
+        val slots = com.echoflow.core.nlu.IntentMatcher().match("calculate 3 plus 5", listOf(f)).first().slots
+        val p = FakePhone(mapOf("home" to calculator), emptyMap(), "home")
+        ReplayEngine(p, p.guard).run(f, slots)
+        assertEquals(listOf("3", "Plus", "5", "Equal"), p.clicked)
+    }
+
+    @Test fun `ordering quantities are unchanged by number values`() {
+        val p = com.echoflow.core.nlu.Utterances.parse("order two garlic bread")
+        assertEquals(2, p.quantity)
+        // Two numbers said and none of them tapped: neither is a quantity ("17 plus 25").
+        val f = calcLesson("calculate 17 plus 25", listOf("1", "7", "Plus", "2", "5", "Equal"))
+        assertTrue(f.slots.none { it.name == "qty" }, f.slots.toString())
+        assertTrue(f.steps.none { it is Step.RepeatTap }, f.steps.toString())
+    }
+
+    @Test fun `a search box that names what it searches still gets enter`() = runTest {
+        for (hint in listOf("Search in mail", "Search messages", "Search your notes")) {
+            val field: (Long) -> ScreenSnapshot = { id -> screen("com.example.app", id) { edit(hint = hint) } }
+            val (f, p) = typingFlow(field, "com.example.app")
+            ReplayEngine(p, p.guard).run(f, mapOf("item" to "invoice"))
+            assertTrue(p.actions.any { it is PlannedAction.ImeEnter }, "$hint: ${p.actions}")
+        }
+    }
+
+    @Test fun `a field that says nothing gets enter only when it was opened from a search control`() = runTest {
+        // A Compose search box whose placeholder is gone once text is typed (Play Store).
+        val bare: (Long) -> ScreenSnapshot = { id -> screen("com.android.vending", id) { icon("Search"); edit() } }
+        fun lesson(opener: String?, template: String): Pair<Flow, FakePhone> {
+            val s = bare(1)
+            val steps = listOfNotNull(
+                Step.LaunchApp("com.android.vending", "Play Store"),
+                opener?.let { Step.Tap(com.echoflow.core.flow.ElementDescriptor(contentDescription = it, className = "android.widget.ImageView")) },
+                Step.TypeText(Descriptors.describe(s, s.elements.indexOfFirst { it.editable }), slot = "item"),
+            )
+            val f = Flow("t", template, "com.android.vending", "Play Store", template, listOf(template.replace("{item}", "chess")),
+                listOf(SlotDef("item", SlotType.TEXT, "chess")), steps)
+            return f to FakePhone(mapOf("home" to bare, "results" to bare), emptyMap(), "home")
+        }
+        val (search, p1) = lesson("Search", "search for {item} on play store")
+        ReplayEngine(p1, p1.guard).run(search, mapOf("item" to "chess"))
+        assertTrue(p1.actions.any { it is PlannedAction.ImeEnter }, p1.actions.toString())
+
+        // The lesson's words alone ("find …") are not evidence: no search control was tapped.
+        val (wordsOnly, p2) = lesson(null, "find {item} and draft a greeting")
+        ReplayEngine(p2, p2.guard).run(wordsOnly, mapOf("item" to "alice"))
+        assertTrue(p2.actions.none { it is PlannedAction.ImeEnter }, p2.actions.toString())
+    }
+
+    @Test fun `a multi-line box is never submitted, even when opened from search`() = runTest {
+        val chat: (Long) -> ScreenSnapshot = { id ->
+            screen("com.whatsapp", id) {
+                icon("Search")
+                edit(inputType = com.echoflow.core.model.InputTypes.TYPE_CLASS_TEXT or com.echoflow.core.model.InputTypes.TYPE_TEXT_FLAG_MULTI_LINE)
+            }
+        }
+        val s = chat(1)
+        val f = Flow("c", "search for {item} on whatsapp", "com.whatsapp", "WhatsApp", "search for {item} on whatsapp", listOf("search for mom on whatsapp"),
+            listOf(SlotDef("item", SlotType.TEXT, "mom")),
+            listOf(Step.LaunchApp("com.whatsapp", "WhatsApp"), Step.Tap(com.echoflow.core.flow.ElementDescriptor(contentDescription = "Search", className = "android.widget.ImageView")),
+                Step.TypeText(Descriptors.describe(s, s.elements.indexOfFirst { it.editable }), slot = "item")))
+        val p = FakePhone(mapOf("home" to chat, "results" to chat), emptyMap(), "home")
+        ReplayEngine(p, p.guard).run(f, mapOf("item" to "mom"))
+        assertTrue(p.actions.none { it is PlannedAction.ImeEnter }, p.actions.toString())
+    }
+
+    @Test fun `AI advice still applies when only a ticking label changed during the call`() = runTest {
+        fun withEta(min: Int): (Long) -> ScreenSnapshot = { id ->
+            oddPopup(id).let { s ->
+                s.copy(elements = s.elements + com.echoflow.core.model.UiElement(
+                    s.elements.size, -1, 1, className = "android.widget.TextView", packageName = pkg,
+                    text = "Arriving in $min min", bounds = com.echoflow.core.model.Bounds(0, 2200, 1080, 2260),
+                ))
+            }
+        }
+        val p = FakePhone(screens + ("odd" to withEta(5)), mapOf(("odd" to "Continue browsing") to "home", ("home" to "Search for restaurant and food") to "search", ("results" to "ADD") to "cart"), "odd")
+        val advisor = RecoveryAdvisor { req ->
+            p.snap = withEta(4)(p.snap.id + 1) // the countdown ticked while the model was thinking
+            RecoveryAdvice.Dismiss(req.screen.first { it.label == "Continue browsing" }.id, "the sheet's only way out")
+        }
+        val r = ReplayEngine(p, p.guard, advisor = advisor).run(flow().copy(steps = flow().steps.drop(1)), mapOf("item" to "garlic bread"))
+        assertEquals("Continue browsing", p.clicked.firstOrNull(), r.events.toString())
+    }
+
+    @Test fun `AI advice is dropped when a tappable row's number changed during the call`() = runTest {
+        fun rooms(first: String, second: String): (Long) -> ScreenSnapshot = { id ->
+            oddPopup(id).let { s ->
+                val n = s.elements.size
+                s.copy(elements = s.elements + listOf(
+                    com.echoflow.core.model.UiElement(n, -1, 1, className = "android.widget.Button", packageName = pkg, text = first, clickable = true,
+                        bounds = com.echoflow.core.model.Bounds(0, 1900, 1080, 2000)),
+                    com.echoflow.core.model.UiElement(n + 1, -1, 1, className = "android.widget.Button", packageName = pkg, text = second, clickable = true,
+                        bounds = com.echoflow.core.model.Bounds(0, 2000, 1080, 2100)),
+                ))
+            }
+        }
+        val p = FakePhone(screens + ("odd" to rooms("Room 12", "Room 34")), emptyMap(), "odd")
+        val advisor = RecoveryAdvisor { req ->
+            p.snap = rooms("Room 34", "Room 12")(p.snap.id + 1) // the rows swapped while the model was thinking
+            RecoveryAdvice.Dismiss(req.screen.first { it.label == "Room 12" }.id, "that row")
+        }
+        ReplayEngine(p, p.guard, stepBudgetMs = 8_000, advisor = advisor).run(flow().copy(steps = flow().steps.drop(1)), mapOf("item" to "garlic bread"))
+        // The stale answer (the old index now shows "Room 34") is dropped; asked again, it finds "Room 12".
+        assertTrue("Room 34" !in p.clicked, p.clicked.toString())
     }
 }

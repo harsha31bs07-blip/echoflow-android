@@ -37,6 +37,13 @@ class TeachingRecorder(
 
     /** Taps come from EchoFlow's own tap relay; the app's click reports are ignored (no doubles). */
     @Volatile var relayMode = false
+
+    /**
+     * The relay layer is letting touches straight through (keyboard up), so it records nothing:
+     * the app's own click reports count again, except the echo of a tap the relay just replayed.
+     */
+    @Volatile var relayPassThrough = false
+    @Volatile private var lastRelayTapAt = 0L
     private val actions = mutableListOf<RawAction>()
     private val risk = ActionRiskClassifier()
     private var typingBounds: Rect? = null
@@ -52,8 +59,12 @@ class TeachingRecorder(
         val pkg = event.packageName?.toString() ?: return
         if (pkg == ownPackage || pkg.startsWith("com.android.systemui")) return
         when (event.eventType) {
-            AccessibilityEvent.TYPE_VIEW_CLICKED -> { lastInputAt = clock(); if (!relayMode) onClick(event, pkg) }
+            AccessibilityEvent.TYPE_VIEW_CLICKED -> {
+                lastInputAt = clock()
+                if (!relayMode || (relayPassThrough && clock() - lastRelayTapAt > RELAY_ECHO_MS)) onClick(event, pkg)
+            }
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> { lastInputAt = clock(); onText(event) }
+            else -> Unit
         }
     }
 
@@ -71,13 +82,13 @@ class TeachingRecorder(
     private fun onClick(event: AccessibilityEvent, pkg: String) {
         val bounds = Rect().also { event.source?.getBoundsInScreen(it) ?: return }
         val cls = event.className?.toString()
-        android.util.Log.i("EchoTeach", "click event $cls $bounds text=${event.text} desc=${event.contentDescription}")
+        android.util.Log.i("EchoTeach", "click event received")
         // Prefer the settled pre-tap screen; the click event can arrive after navigation.
         val (snap, index) = listOfNotNull(previous(), capture()).firstNotNullOfOrNull { s ->
             findByBounds(s, bounds, cls, editable = false, exactOnly = true)?.let { s to it }
         } ?: capture()?.let { s -> findByBounds(s, bounds, cls, editable = false)?.let { s to it } }
             ?: return android.util.Log.i("EchoTeach", "  -> no matching element; dropped").let { }
-        android.util.Log.i("EchoTeach", "  -> recorded #$index ${snap.elements[index].viewId} '${snap.elements[index].label}'")
+        android.util.Log.i("EchoTeach", "recorded element #$index")
         val assessment = risk.assess(snap, snap.elements[index])
         if (assessment.risk == ActionRisk.COMMIT) {
             onCommitTap(assessment.evidence ?: "pay")
@@ -128,6 +139,7 @@ class TeachingRecorder(
      */
     fun recordRelayTap(snap: ScreenSnapshot, x: Int, y: Int): RelayTap {
         lastInputAt = clock()
+        lastRelayTapAt = lastInputAt
         val hit = RelayHitTest.at(snap, x, y) ?: return RelayTap.NOTHING_THERE
         val under = snap.elements[hit.index]
         val target = snap.elements[hit.actionIndex]
@@ -196,5 +208,10 @@ class TeachingRecorder(
         return (same.firstOrNull { it.className == className && it.label != null }
             ?: same.firstOrNull { it.className == className }
             ?: same.maxByOrNull { it.depth })?.index
+    }
+
+    private companion object {
+        /** The app's click report for a tap the relay replayed arrives within this window. */
+        const val RELAY_ECHO_MS = 800L
     }
 }

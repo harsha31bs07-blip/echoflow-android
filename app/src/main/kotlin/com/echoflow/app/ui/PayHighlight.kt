@@ -5,7 +5,6 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.PixelFormat
-import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
@@ -67,7 +66,7 @@ class PayHighlight(private val service: AccessibilityService) {
             val t = (System.currentTimeMillis() - start) % 1_400L / 1_400f
             paint.alpha = if (reduced) 230 else (140 + 115 * kotlin.math.sin(t * Math.PI * 2).toFloat().let { (it + 1) / 2 }).toInt()
             val inset = paint.strokeWidth / 2
-            canvas.drawRoundRect(RectF(inset, inset, width - inset, height - inset), dp(14).toFloat(), dp(14).toFloat(), paint)
+            canvas.drawRoundRect(inset, inset, width - inset, height - inset, dp(14).toFloat(), dp(14).toFloat(), paint)
             if (!reduced) postInvalidateOnAnimation()
         }
     }

@@ -23,7 +23,7 @@ class TalkTileService : TileService() {
         val ready = EchoRuntime.service != null
         t.state = Tile.STATE_INACTIVE
         t.label = "Talk to EchoFlow"
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) t.subtitle = if (ready) "Tap to speak" else "Set up first"
+        t.subtitle = if (ready) "Tap to speak" else "Set up first"
         t.contentDescription = if (ready) "Talk to EchoFlow: tap to speak" else "Talk to EchoFlow: open EchoFlow to set it up"
         t.updateTile()
     }
@@ -35,7 +35,9 @@ class TalkTileService : TileService() {
             return
         }
         // Close the shade, then open the microphone once it's out of the way.
-        service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE)
+        }
         Handler(Looper.getMainLooper()).postDelayed({ EchoRuntime.orchestrator.onSpeakPressed() }, SHADE_CLOSE_MS)
     }
 

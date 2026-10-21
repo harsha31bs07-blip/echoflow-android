@@ -148,6 +148,21 @@ object InputTypes {
     const val TYPE_TEXT_VARIATION_WEB_PASSWORD = 0x000000e0
     const val TYPE_NUMBER_VARIATION_PASSWORD = 0x00000010
 
+    const val TYPE_TEXT_VARIATION_EMAIL_SUBJECT = 0x00000030
+    const val TYPE_TEXT_VARIATION_SHORT_MESSAGE = 0x00000040
+    const val TYPE_TEXT_VARIATION_LONG_MESSAGE = 0x00000050
+    const val TYPE_TEXT_FLAG_MULTI_LINE = 0x00020000
+    const val TYPE_TEXT_FLAG_IME_MULTI_LINE = 0x00040000
+
+    /** A chat, comment or compose box: pressing Enter there can send or post what was typed. */
+    fun isMessageLike(inputType: Int): Boolean {
+        if (inputType and TYPE_MASK_CLASS != TYPE_CLASS_TEXT) return false
+        if (inputType and (TYPE_TEXT_FLAG_MULTI_LINE or TYPE_TEXT_FLAG_IME_MULTI_LINE) != 0) return true
+        return (inputType and TYPE_MASK_VARIATION) in setOf(
+            TYPE_TEXT_VARIATION_SHORT_MESSAGE, TYPE_TEXT_VARIATION_LONG_MESSAGE, TYPE_TEXT_VARIATION_EMAIL_SUBJECT,
+        )
+    }
+
     fun isNumeric(inputType: Int): Boolean {
         val cls = inputType and TYPE_MASK_CLASS
         return cls == TYPE_CLASS_NUMBER || cls == TYPE_CLASS_PHONE

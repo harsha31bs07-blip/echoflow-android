@@ -59,6 +59,41 @@ class FlowCompilerTest {
         assertTrue(r.dropped.any { it.contains("launcher") }, r.dropped.toString())
     }
 
+    @Test fun `a search bar showing the value before it is typed is not tied to the item`() {
+        // Domino's rotates its search hint: "Search for Garlic Bread" happened to show at the tap.
+        val dominosHome = screen(pkg, id = 5) { val bar = container(); text("Search for", bar); text("Garlic Bread", bar) }
+        val actions = listOf(
+            tap(dominosHome, "Garlic Bread", 1_000, search),
+            Fingerprints.type(search, 0, "garlic bread", 2_000),
+            tap(results, "Garlic Bread", 4_000, cart),
+        )
+        val f = FlowCompiler().compile("f5", "teach order a garlic bread", actions, appLabel = "Swiggy").flow
+        val bar = assertIs<Step.Tap>(f.steps[1])
+        assertEquals(null, bar.slot)
+        assertEquals("Garlic Bread", bar.target.text)
+        assertEquals("item", assertIs<Step.TypeText>(f.steps[2]).slot)
+        assertEquals("item", assertIs<Step.Tap>(f.steps[3]).slot) // the result, picked after typing
+    }
+
+    @Test fun `a restaurant card that also names the dish typed later keeps the restaurant slot`() {
+        val z = "com.application.zomato"
+        val zHome = screen(z, id = 11) { button("Search for restaurants and dishes") }
+        val zSearch = screen(z, id = 12) { edit(hint = "Restaurant name or a dish") }
+        val zResults = screen(z, id = 13) { val c = container(clickable = true); text("Udupi Vaibhav", c); text("Masala Dosa, South Indian", c) }
+        val menu = screen(z, id = 14) { text("Udupi Vaibhav"); button("Search in menu") }
+        val menuSearch = screen(z, id = 15) { edit(hint = "Search in Udupi Vaibhav") }
+        val actions = listOf(
+            tap(zHome, "Search for restaurants and dishes", 0, zSearch),
+            Fingerprints.type(zSearch, 0, "udupi vaibhav", 1_000),
+            tap(zResults, "Udupi Vaibhav", 2_000, menu),
+            tap(menu, "Search in menu", 3_000, menuSearch),
+            Fingerprints.type(menuSearch, 0, "masala dosa", 4_000),
+        )
+        val f = FlowCompiler().compile("f9", "teach order masala dosa from udupi vaibhav on zomato", actions, appLabel = "Zomato").flow
+        val card = f.steps.filterIsInstance<Step.Tap>().first { it.target.text?.contains("{") == true || it.slot != null }
+        assertEquals("restaurant", card.slot, f.steps.toString())
+    }
+
     @Test fun `slot values match word prefixes`() {
         assertTrue(com.echoflow.core.flow.ElementResolver.valueMatch("garlic bread", null, listOf("Garlic Breadsticks", "₹99")) > 0)
         assertEquals(0.0, com.echoflow.core.flow.ElementResolver.valueMatch("garlic bread", null, listOf("Paneer Tikka")))
@@ -74,6 +109,27 @@ class FlowCompilerTest {
         val r = FlowCompiler().compile("f2", "open search", actions)
         assertEquals(2, r.flow.steps.size, r.flow.steps.toString()) // launch + search tap
         assertEquals(2, r.dropped.count { it.startsWith("detour") })
+    }
+
+    @Test fun `taps that stay on one screen are kept, not treated as detours`() {
+        val calc = screen("com.sec.android.app.popupcalculator", id = 20) {
+            text("Calculator"); button("7"); button("8"); button("Plus"); button("Equal")
+        }
+        val keys = listOf("7", "Plus", "8", "Equal")
+        val actions = keys.mapIndexed { i, k -> tap(calc, k, i * 1_000L, calc) }
+        val r = FlowCompiler().compile("f3", "do my usual sum on the calculator", actions, appLabel = "Calculator")
+        assertEquals(keys, r.flow.steps.drop(1).map { (it as? Step.Tap)?.target?.text }, "${r.flow.slots} ${r.flow.steps} ${r.dropped}")
+        assertTrue(r.dropped.none { it.startsWith("detour") }, r.dropped.toString())
+
+        val settings = screen("com.android.settings", id = 21) {
+            text("Connections")
+            node("android.widget.Switch", label = "Wi-Fi", clickable = true)
+            node("android.widget.Switch", label = "Bluetooth", clickable = true)
+        }
+        val toggles = listOf(tap(settings, "Wi-Fi", 0, null), tap(settings, "Bluetooth", 1_000, null))
+        val s = FlowCompiler().compile("f4", "turn on wifi and bluetooth", toggles, appLabel = "Settings")
+        assertEquals(3, s.flow.steps.size, s.flow.steps.toString())
+        assertTrue(s.dropped.none { it.startsWith("detour") }, s.dropped.toString())
     }
 
     private fun pizzaDemonstration(item: String = "margherita", extraSearches: List<String> = emptyList()): List<RawAction> {

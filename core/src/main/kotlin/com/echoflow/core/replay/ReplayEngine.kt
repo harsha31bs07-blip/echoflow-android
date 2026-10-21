@@ -17,6 +17,7 @@ import com.echoflow.core.nlu.IntentMatcher
 import com.echoflow.core.model.UiElement
 import com.echoflow.core.model.WindowType
 import com.echoflow.core.runlog.RunStatus
+import com.echoflow.core.safety.AiScreenPolicy
 import com.echoflow.core.safety.EmptySheet
 import com.echoflow.core.safety.GuardState
 import com.echoflow.core.safety.GestureSafety
@@ -30,6 +31,9 @@ import kotlinx.coroutines.CancellationException
 /** What the replay engine needs from the device. Implemented by the app; faked in tests. */
 interface ReplayHost {
     fun current(): ScreenSnapshot?
+
+    /** A fresh capture for AI checks; a failed capture must not fall back to cached content. */
+    suspend fun captureForAi(): ScreenSnapshot?
 
     /** Waits for a snapshot newer than [afterId] and then for the screen to go quiet. */
     suspend fun awaitSettled(afterId: Long, timeoutMs: Long): ScreenSnapshot?
@@ -156,11 +160,11 @@ class ReplayEngine(
             throw e
         }
         // A flow that ends by typing a search: submit it (the teacher pressed enter/search, which
-        // isn't reported as a tap).
+        // isn't reported as a tap). Only in a clearly search-like field: in a chat or note, Enter can send.
         val typedLast = lastTyped
         if (typedLast != null && steps.lastOrNull() is Step.TypeText) {
             host.current()?.let { s ->
-                resolver.resolve(s, typedLast, slots, editableOnly = true)?.let { f ->
+                resolver.resolve(s, typedLast, slots, editableOnly = true)?.takeIf { isSearchField(s.elements[it.index], steps, steps.lastIndex) }?.let { f ->
                     events += "pressed enter on the search field"
                     act(PlannedAction.ImeEnter(s.id, f.index), GateContext(explicitlyTaught = true, resolverConfidence = f.score), s)
                 }
@@ -475,6 +479,24 @@ class ReplayEngine(
                 }
             }
 
+            // The source is already open: Zomato's suggestion can open the restaurant itself,
+            // skipping the results card that was taught next. The step after it (the menu's
+            // Search) is here, and tapping the name again would open the restaurant's info page.
+            // Only for a results-card tap after a different source tap (a repeated tap of the same
+            // target is not "already open"), and only on the next step's own view id.
+            val prev = steps.getOrNull(i - 1) as? Step.Tap
+            if (step is Step.Tap && step.pick == null && step.slot in SourceSlots.names &&
+                prev?.slot == step.slot && prev != step) {
+                val next = steps.getOrNull(i + 1) as? Step.Tap
+                val there = next?.takeIf { it.target.viewId != null }?.let { n -> resolve(n, snap, slots)?.takeIf { r ->
+                    r.score >= SOURCE_OPEN_SCORE && snap.elements[r.index].viewId == n.target.viewId
+                } }
+                if (there != null) {
+                    events += "${slots[step.slot] ?: step.slot} was already open"
+                    return StepResult.Done
+                }
+            }
+
             val resolution = resolve(step, snap, slots)?.takeIf { r ->
                 (!searchStep || onScreen(snap, snap.elements[r.index])) &&
                     (!taughtSearchFieldTap || snap.elements[r.index].let { it.editable && !isLocationBox(it) })
@@ -558,7 +580,8 @@ class ReplayEngine(
                     ?: snap.appElements().filter { it.visible && it.editable && !it.password && !isLocationBox(it) }
                         .let { boxes -> boxes.firstOrNull { it.focused } ?: boxes.singleOrNull() }
                         ?.let { Resolution(it.index, it.index, FIELD_SCORE, 0.0) }
-                if (field != null) {
+                val typedAt = (i downTo 0).firstOrNull { steps[it] is Step.TypeText } ?: -1
+                if (field != null && isSearchField(snap.elements[field.index], steps, typedAt)) {
                     events += "pressed enter on the search field"
                     act(PlannedAction.ImeEnter(snap.id, field.index), GateContext(explicitlyTaught = true, resolverConfidence = field.score), snap)
                     continue
@@ -759,10 +782,11 @@ class ReplayEngine(
      * only taps the risk check calls SAFE, and a "this is the step's button" answer needs
      * [ADVICE_TARGET_CONFIDENCE]. The action still goes through the safety gate.
      */
-    private suspend fun consultAdvisor(flow: Flow, steps: List<Step>, i: Int, snap: ScreenSnapshot, slots: MutableMap<String, String>): AdviceOutcome {
+    private suspend fun consultAdvisor(flow: Flow, steps: List<Step>, i: Int, previous: ScreenSnapshot, slots: MutableMap<String, String>): AdviceOutcome {
         val a = advisor ?: return AdviceOutcome.Nothing
-        val verdict = guard.classify(snap)
-        if (verdict.kinds.isNotEmpty() || verdict.isCheckout) return AdviceOutcome.Nothing
+        if (!AiScreenPolicy.allows(previous, guard)) return AdviceOutcome.Nothing
+        var snap = host.captureForAi() ?: return AdviceOutcome.Nothing
+        if (!AiScreenPolicy.allows(snap, guard) || !sameAdviceScreen(previous, snap)) return AdviceOutcome.Nothing
         val items = RecoveryPrompt.screenItems(snap)
         if (items.isEmpty()) return AdviceOutcome.Nothing
         val step = steps[i]
@@ -781,6 +805,9 @@ class ReplayEngine(
             noEffect = items.filter { name(it.id) in noEffect }.map { it.id }.toSet(),
         )
         val advice = a.advise(request)
+        val after = host.captureForAi() ?: return AdviceOutcome.Nothing
+        if (!AiScreenPolicy.allows(after, guard) || !sameAdviceScreen(snap, after)) return AdviceOutcome.Nothing
+        snap = after
         if (advice == null) {
             events += "asked the AI helper; no answer"
             return AdviceOutcome.Nothing
@@ -826,7 +853,9 @@ class ReplayEngine(
                 }
             }
             is RecoveryAdvice.Target -> {
-                if (advice.id !in ids || advice.confidence < ADVICE_TARGET_CONFIDENCE) {
+                if (advice.id !in ids || !advice.confidence.isFinite() ||
+                    advice.confidence !in ADVICE_TARGET_CONFIDENCE..1.0
+                ) {
                     events += "AI helper wasn't sure enough (${"%.2f".format(advice.confidence)}); ignored"
                     return AdviceOutcome.Nothing
                 }
@@ -890,6 +919,37 @@ class ReplayEngine(
                 events += "AI helper: ${advice.reason.ifBlank { "nothing sensible to do here" }}"
                 AdviceOutcome.Nothing
             }
+        }
+    }
+
+    // Capture IDs change even on an unchanged screen. Compare content, not IDs or a lossy hash.
+    /**
+     * The AI helper names elements by their index in the list it was shown, so the screen must be
+     * the same one: same element tree, and the same items as shown (labels redacted, numbers
+     * masked). A ticking timer, an ETA or a moving banner position doesn't count as a new screen.
+     */
+    private fun sameAdviceScreen(before: ScreenSnapshot, after: ScreenSnapshot): Boolean {
+        if (before.packageName != after.packageName || before.activityName != after.activityName ||
+            before.screenWidth != after.screenWidth || before.screenHeight != after.screenHeight
+        ) return false
+        fun shape(s: ScreenSnapshot) = s.appElements().map { e ->
+            listOf(e.index, e.parent, e.windowId, e.className, e.viewId, e.clickable, e.editable, e.password, e.visible)
+        }
+        // Numbers may tick only in plain status text: anything tappable, or inside something tappable
+        // (a row the advice could pick), must read exactly as the model saw it.
+        fun items(s: ScreenSnapshot) = RecoveryPrompt.screenItems(s).map { item ->
+            if (actionable(s, item.id)) item else item.copy(label = item.label?.replace(DIGIT, "#"))
+        }
+        return shape(before) == shape(after) && items(before) == items(after)
+    }
+
+    private fun actionable(s: ScreenSnapshot, index: Int): Boolean {
+        var e = s.elements.getOrNull(index) ?: return true
+        var hops = 0
+        while (true) {
+            if (e.clickable || e.longClickable || e.editable || e.checkable) return true
+            if (e.parent < 0 || hops++ > 12) return false
+            e = s.elements.getOrNull(e.parent) ?: return false
         }
     }
 
@@ -993,6 +1053,11 @@ class ReplayEngine(
      */
     private suspend fun retryIgnoredSource(step: Step.Tap, before: ScreenSnapshot, slots: Map<String, String>, ctx: GateContext, nextStep: Step?): ActionOutcome? {
         if (step.pick != null || step.slot !in SourceSlots.names) return null
+        // A search control that only sits beside the source's name (Zomato's menu "Search" under the
+        // restaurant heading) is not a source row; the search screen it opens still shows the name.
+        // (A card's image or rating, slotted through its row, is: it may still need the retry.)
+        val ownWords = listOfNotNull(step.target.text, step.target.contentDescription).flatMap(TextNormalizer::tokens)
+        if ("search" in ownWords) return null
         fun sourceRow(s: ScreenSnapshot): Resolution? = resolve(step, s, slots)?.takeIf { r ->
             !s.elements[r.index].editable && s.elements[r.actionIndex].let { it.clickable && !it.editable && !it.password }
         }
@@ -1229,6 +1294,10 @@ class ReplayEngine(
             (listOf(w) + ADDRESS_ALIASES.filterKeys { TextNormalizer.normalize(w) in it }.values).firstNotNullOfOrNull { name ->
                 options.entries.firstOrNull { ElementResolver.valueMatch(name, it.key, emptyList()) > 0 }
             }
+                // A sentence naming exactly one saved address: "home, please", "deliver it to work".
+                // Not when it negates ("not home") or the name is a generic word ("Other").
+                ?: options.entries.singleOrNull { ElementResolver.valueMatch(it.key, w, emptyList()) > 0 }
+                    ?.takeIf { e -> TextNormalizer.tokens(w).none { it in NEGATIONS } && TextNormalizer.normalize(e.key) !in GENERIC_ADDRESS_NAMES }
         }
         var chosen = find(slots["address"])
         if (chosen == null && slots["address"] == null) {
@@ -1940,7 +2009,37 @@ class ReplayEngine(
             .take(14)
     }
 
+    /**
+     * Enter is pressed for the user only in a search box, never in a chat/comment/compose box, where
+     * Enter can send or post the text:
+     *  - a multi-line or message-type field: never;
+     *  - the field says search (hint, id, class or description): yes, even "Search messages";
+     *  - the field says message, comment, note…: no;
+     *  - the field says nothing (a Compose box whose placeholder is gone): only if the teacher
+     *    opened it from a search control (the step right before typing was "Search").
+     * Evidence comes from the field itself, as seen now and as taught, never from the lesson's words.
+     */
+    private fun isSearchField(e: UiElement, steps: List<Step>, typeIndex: Int): Boolean {
+        if (com.echoflow.core.model.InputTypes.isMessageLike(e.inputType)) return false
+        val taught = (steps.getOrNull(typeIndex) as? Step.TypeText)?.target
+        val words = (TextNormalizer.tokens(e.hintText) + TextNormalizer.tokens(e.contentDescription) +
+            TextNormalizer.viewIdTokens(e.viewId) + TextNormalizer.viewIdTokens(e.className.substringAfterLast('.')) +
+            TextNormalizer.viewIdTokens(taught?.viewId) + TextNormalizer.tokens(taught?.contentDescription) +
+            TextNormalizer.viewIdTokens(taught?.parentSignature)).toSet()
+        if (words.any { it in SEARCH_FIELD_WORDS }) return true
+        if (words.any { it in MESSAGE_FIELD_WORDS }) return false
+        val opener = (steps.getOrNull(typeIndex - 1) as? Step.Tap)?.target ?: return false
+        return (TextNormalizer.tokens(opener.text) + TextNormalizer.tokens(opener.contentDescription) +
+            TextNormalizer.viewIdTokens(opener.viewId)).any { it in SEARCH_FIELD_WORDS }
+    }
+
     companion object {
+        private val SEARCH_FIELD_WORDS = setOf("search", "find", "query", "lookup")
+        private val DIGIT = Regex("\\d") // masks ticking numbers when comparing advice screens
+        private val MESSAGE_FIELD_WORDS = setOf(
+            "message", "messages", "msg", "reply", "comment", "comments", "chat", "compose", "caption",
+            "note", "notes", "body", "post", "status", "tweet", "mail", "email", "subject", "write", "review",
+        )
         const val STEP_BUDGET_MS = 12_000L
         /** AI help: at most this many suggestions per step, only after the step was stuck this long. */
         const val MAX_ADVICE = 3
@@ -1954,6 +2053,8 @@ class ReplayEngine(
         private const val SOURCE_EFFECT_WAIT_MS = 2_000L
         private val STAR_RATING = Regex("[1-5]\\.[0-9]")
         private val NAV_TAB = Regex("\\btab \\d+ of \\d+\\b")
+        private val NEGATIONS = setOf("not", "no", "dont", "don't", "except", "but", "instead", "nahi", "mat")
+        private val GENERIC_ADDRESS_NAMES = setOf("other", "others", "new", "current")
         private val ADDRESS_ALIASES = mapOf(
             setOf("ghar", "mera ghar", "my place", "house") to "home",
             setOf("office", "daftar", "my office", "workplace") to "work",
@@ -1988,6 +2089,8 @@ class ReplayEngine(
         const val SLOT_TAP_SCORE = 0.5
         const val FIELD_SCORE = 0.45
         const val LOOKAHEAD_SCORE = 0.85
+        /** The next taught control, by its own view id, proving the source already opened. */
+        const val SOURCE_OPEN_SCORE = 0.75
         const val MAX_SCROLLS = 3
         const val OPAQUE_GRACE_MS = 6_000L
         private const val ADDRESS_SETTLE_MS = 4_000L

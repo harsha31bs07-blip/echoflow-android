@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The prism build keeps the hackathon app's names; the beta build uses src/main's. -->
+    <string name="app_name">EchoFlow</string>
+    <string name="accessibility_service_label">EchoFlow automation</string>
+</resources>

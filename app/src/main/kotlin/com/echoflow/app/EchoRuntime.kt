@@ -17,6 +17,8 @@ object EchoRuntime {
         private set
     lateinit var guard: SafetyGuard
         private set
+    // Orchestrator retains only applicationContext; the service reference is cleared by detach.
+    @android.annotation.SuppressLint("StaticFieldLeak")
     lateinit var orchestrator: com.echoflow.app.orchestrator.Orchestrator
         private set
 

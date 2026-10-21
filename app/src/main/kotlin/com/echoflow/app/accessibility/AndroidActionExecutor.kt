@@ -32,7 +32,7 @@ internal class AndroidActionExecutor(
             is PlannedAction.LaunchApp -> launch(action.packageName)
             is PlannedAction.Targeted -> {
                 val node = resolveNode(action) ?: return@withContext false.also {
-                    Log.i(TAG, "no live node for $action (snapshot gone or node refreshed away)")
+                    Log.i(TAG, "no live node (snapshot gone or node refreshed away)")
                 }
                 when (action) {
                     // Views that handle touches themselves (Lynx/Compose/custom) refuse ACTION_CLICK;
@@ -40,7 +40,7 @@ internal class AndroidActionExecutor(
                     // something that could pay, order or delete also sits under that point.
                     is PlannedAction.Click -> (!action.gesture && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) || run {
                         val blocked = GestureSafety.blocker(snapshot, action.elementIndex)
-                        if (blocked != null) Log.i(TAG, "no gesture for #${action.elementIndex}: $blocked")
+                        if (blocked != null) Log.i(TAG, "gesture blocked for element #${action.elementIndex}")
                         (blocked == null && tapCentre(node)).also { ok ->
                             if (blocked == null) Log.i(TAG, "gesture ${if (ok) "sent" else "failed"} for #${action.elementIndex}")
                         }

@@ -4,8 +4,12 @@ import android.content.Context
 import android.util.Log
 import com.echoflow.app.EchoRuntime
 import com.echoflow.app.llm.GeminiClient
+import com.echoflow.app.llm.CommandMatching
+import com.echoflow.app.llm.CommandScreenSafety
+import com.echoflow.app.llm.CommandGateLog
 import com.echoflow.app.store.FlowStore
 import com.echoflow.app.store.RunStore
+import com.echoflow.app.store.StorageException
 import com.echoflow.app.teach.TeachingRecorder
 import com.echoflow.core.decision.Decision
 import com.echoflow.core.decision.DecisionLayer
@@ -25,11 +29,14 @@ import com.echoflow.core.text.TextNormalizer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 enum class Mode { IDLE, LISTENING, TEACHING, RUNNING, ASKING }
@@ -50,15 +57,18 @@ class Orchestrator(context: Context) {
     // A bug in one command must never take down the accessibility service with it.
     private val scope = CoroutineScope(
         SupervisorJob() + Dispatchers.Main + kotlinx.coroutines.CoroutineExceptionHandler { _, e ->
-            Log.e(TAG, "command failed", e)
-            _state.value = UiState(Mode.IDLE, "Something went wrong: ${e.javaClass.simpleName}. Please try again.")
+            Log.e(TAG, "command failed")
         },
     )
     private val matcher = IntentMatcher()
     // A key pasted in the app wins; a build-time key (local.properties) is the fallback.
-    private val gemini = GeminiClient(apiKey = { EchoRuntime.prefs.geminiKey.ifBlank { com.echoflow.app.BuildConfig.GEMINI_API_KEY } })
-    val flows = FlowStore(app)
-    val runs = RunStore(app)
+    private val gemini = GeminiClient(
+        apiKey = { EchoRuntime.prefs.geminiKey.ifBlank { com.echoflow.app.BuildConfig.GEMINI_API_KEY } },
+        installToken = { EchoRuntime.prefs.relayInstallToken },
+    )
+    private val commandMatching = CommandMatching(matcher, ::commandScreenAllowed, gemini::matchIntent)
+    internal val flows = FlowStore(app)
+    internal val runs = RunStore(app)
 
     /** Replay memory, e.g. the delivery address picked last time per app. */
     val memory: android.content.SharedPreferences = app.getSharedPreferences("echoflow_memory", Context.MODE_PRIVATE)
@@ -67,19 +77,15 @@ class Orchestrator(context: Context) {
     val state: StateFlow<UiState> get() = _state
 
     private var recorder: TeachingRecorder? = null
-    private var runJob: Job? = null
-    /** What the current run is doing, for "I'm still working on …". */
-    private var runningWhat: String? = null
+    private val commands = CommandSession()
 
     /** Counts presses of Speak, so only the newest listening session updates the state. */
     @Volatile private var listenSession = 0
 
-    /** The step the current run is on (number, description), for a cancelled run's record. */
-    @Volatile var currentStep: Pair<Int, String>? = null
     @Volatile private var typedAnswer: kotlinx.coroutines.CompletableDeferred<String?>? = null
 
     val activeRecorder: TeachingRecorder? get() = recorder
-    val busy: Boolean get() = _state.value.mode != Mode.IDLE
+    val busy: Boolean get() = commands.isBusy || _state.value.mode != Mode.IDLE
 
     private val voice get() = EchoRuntime.service?.voice
 
@@ -91,18 +97,51 @@ class Orchestrator(context: Context) {
         _state.value = _state.value.copy(status = text)
     }
 
+    private fun launchCommand(entry: MainActivityCommandEntry? = null, block: suspend () -> Unit): Boolean = commands.start(scope) { operation ->
+        if (com.echoflow.app.BuildConfig.DEBUG) Log.i(TAG, "command event=start id=${operation.id}")
+        try {
+            if (entry == null) block() else withContext(entry) { block() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: StorageException) {
+            operation.update { _state.value = UiState(Mode.IDLE, requireNotNull(e.message)) }
+        } catch (e: Exception) {
+            Log.e(TAG, "command failed")
+            operation.update { _state.value = UiState(Mode.IDLE, "Something went wrong: ${e.javaClass.simpleName}. Please try again.") }
+        } finally {
+            operation.update {
+                if (_state.value.mode != Mode.TEACHING) {
+                    _state.value = _state.value.copy(mode = Mode.IDLE, question = null, choices = emptyList())
+                }
+            }
+            if (com.echoflow.app.BuildConfig.DEBUG) Log.i(TAG, "command event=end id=${operation.id}")
+        }
+    }
+
+    private suspend fun currentOperation(): CommandSession.Operation {
+        val context = currentCoroutineContext()
+        context.ensureActive()
+        return requireNotNull(context[CommandSession.Operation]).also { it.ensureCurrent() }
+    }
+
     // ---------------- entry points ----------------
 
     /** Bubble "Speak" button. While a question is open, the answer goes to the question. */
-    fun onSpeakPressed() {
-        if (_state.value.mode == Mode.ASKING || _state.value.mode == Mode.RUNNING) return
+    fun onSpeakPressed() = speakPressed(null)
+
+    internal fun onMainActivitySpeakPressed(entry: MainActivityCommandEntry) = speakPressed(entry)
+
+    private fun speakPressed(entry: MainActivityCommandEntry?) {
+        if (commands.isBusy || _state.value.mode == Mode.ASKING || _state.value.mode == Mode.RUNNING) return
         // Each press is its own session; an older one that ends later must not reset the state.
         val session = ++listenSession
-        scope.launch {
+        launchCommand(entry) {
+            val operation = currentOperation()
             val before = if (_state.value.mode == Mode.LISTENING) Mode.IDLE else _state.value.mode
             _state.value = _state.value.copy(mode = if (before == Mode.TEACHING) Mode.TEACHING else Mode.LISTENING, status = "Listening…")
             val text = listen()
-            if (session != listenSession) return@launch // a newer press took over
+            operation.ensureCurrent()
+            if (session != listenSession) return@launchCommand
             if (before != Mode.TEACHING) _state.value = _state.value.copy(mode = Mode.IDLE)
             if (text.isNullOrBlank()) {
                 status(when {
@@ -110,36 +149,44 @@ class Orchestrator(context: Context) {
                     voice?.lastCancelled == true -> "Okay, I stopped listening."
                     else -> "I didn't catch that. Tap the sound-wave button to try again."
                 })
-                return@launch
+                return@launchCommand
             }
             handle(text)
         }
     }
 
-    /** Typed command (main screen box) — same path as speech. */
-    fun onTyped(text: String) {
+    fun onTyped(text: String) = typed(text, null)
+
+    internal fun onMainActivityTyped(text: String, entry: MainActivityCommandEntry) = typed(text, entry)
+
+    private fun typed(text: String, entry: MainActivityCommandEntry?) {
+        if (matcher.meta(text) == MetaIntent.Stop) { stop(); return }
         typedAnswer?.let { if (!it.isCompleted) { it.complete(text); voice?.stopSpeaking(); voice?.cancelListening(); return } }
-        scope.launch { handle(text) }
+        if (!launchCommand(entry) { handle(text) }) {
+            status("A command is already in progress. Tap Stop to cancel it before starting another.")
+        }
     }
 
     /** A choice button in the bubble. */
     fun onChoice(choice: String) {
-        typedAnswer?.complete(choice)
+        val answer = typedAnswer?.takeIf { it.isActive } ?: return
+        answer.complete(choice)
         // Answered before the question finished: stop reading it out and go on at once.
         voice?.stopSpeaking()
         voice?.cancelListening()
     }
 
-    fun onDonePressed() = scope.launch { finishTeaching("user") }
+    fun onDonePressed() = finishRecording("user")
 
-    fun onStopPressed() = scope.launch { stop() }
+    fun onStopPressed() = stop()
 
     // ---------------- routing ----------------
 
     private suspend fun handle(text: String) {
-        Log.i(TAG, "utterance: $text")
+        currentOperation()
         status("“$text”")
         val meta = matcher.meta(text)
+        if (meta == MetaIntent.Stop) { stop(); return }
         if (_state.value.mode == Mode.TEACHING) {
             if (TextNormalizer.normalize(text) in RELAY_WORDS) {
                 val r = recorder
@@ -161,18 +208,10 @@ class Orchestrator(context: Context) {
             }
             return
         }
-        // One task at a time: a second command mid-run would fight the first over the screen.
-        // Stop, "what happened" and the like still work.
-        // (RUNNING is set before "Okay, …" is spoken; the job only starts after it.)
-        // (Not runJob: it stays active while the result is spoken, after the run has ended.)
-        val busy = _state.value.mode == Mode.RUNNING
-        if (busy && (meta == null || meta is MetaIntent.Teach)) {
-            say("I'm still working on ${runningWhat ?: "the last task"}. Say stop to cancel it, or ask me again when I'm done.")
-            return
-        }
+        _state.value = _state.value.copy(mode = Mode.RUNNING)
         when (meta) {
             is MetaIntent.Teach -> startTeaching(meta.utterance)
-            MetaIntent.Report -> say(runs.last()?.spokenSummary() ?: "I haven't run anything yet.")
+            MetaIntent.Report -> reportLastRun()
             MetaIntent.ListFlows -> listFlows()
             MetaIntent.Stop -> stop()
             MetaIntent.Continue -> resumeAfterHandOff()
@@ -182,12 +221,21 @@ class Orchestrator(context: Context) {
     }
 
     private suspend fun command(raw: String) {
+        currentOperation()
+        _state.value = UiState(Mode.RUNNING, "Matching command…")
+        // A fresh look at the screen first (the cached one can be a step behind): never start from a
+        // payment, OTP, login or unreadable screen. Then a new command is the user's go-ahead to
+        // re-arm the guard (after a checkout hand-off). AI matching has its own, stricter check.
+        val fresh = freshCommandScreen()
+        if (fresh != null && !safeToStartFrom(fresh)) return
+        if (!prepareGuard(fresh)) return
         // "Don't order…": nothing to do (it used to be read as an order for "dont …").
         if (Utterances.isNegated(raw)) return say("Okay, I won't do anything.")
         // "Forget the pizza one": delete a learned flow, after a yes.
         FORGET.find(TextNormalizer.normalize(raw))?.let { m -> return forget(m.groupValues[1]) }
         val all = flows.all()
         if (all.isEmpty()) {
+            if (flows.state.value.unreadableFiles > 0) return say("I couldn't read your saved lessons. Their files have been kept; check the app for details.")
             offerTeach(raw, "I don't know how to \"$raw\" yet. Want to teach me? Say yes, then show me.")
             return
         }
@@ -222,11 +270,19 @@ class Orchestrator(context: Context) {
         }
     }
 
+    private suspend fun commandScreenAllowed(): Boolean {
+        val operation = currentOperation()
+        val capture = EchoRuntime.service?.captureForCommand()
+        operation.ensureCurrent()
+        val decision = CommandScreenSafety.evaluateCommand(capture, EchoRuntime.guard, currentCoroutineContext()[MainActivityCommandEntry])
+        CommandGateLog.write(decision, com.echoflow.app.BuildConfig.DEBUG) { tag, message -> Log.i(tag, message) }
+        return decision == com.echoflow.core.safety.AiScreenPolicy.Decision.ALLOWED
+    }
+
     private suspend fun candidatesFor(text: String, all: List<Flow>): List<Candidate> {
-        val local = matcher.match(text, all)
-        val llm = if (local.firstOrNull()?.source in setOf("exact", "template")) null else gemini.matchIntent(text, all)
-        val candidates = if (llm == null) local else matcher.match(text, all, llm)
-        Log.i(TAG, "candidates: " + candidates.joinToString { "${it.flow.id}=${"%.2f".format(it.score)}/${it.source}" } + " llm=$llm err=${gemini.lastError}")
+        val candidates = commandMatching.match(text, all)
+        currentOperation()
+        Log.i(TAG, "candidate count=${candidates.size}")
         return candidates
     }
 
@@ -248,9 +304,7 @@ class Orchestrator(context: Context) {
     /** One task, then the next: only if the first one finished (not at a payment screen). */
     private suspend fun runBoth(first: Candidate, second: Candidate, raw: String) {
         say("That's two things. I'll do them one at a time: first ${DecisionLayer.describe(first)}, then ${DecisionLayer.describe(second)}.")
-        runFlow(first, raw)
-        runJob?.join()
-        when (runs.last()?.status) {
+        when (runFlow(first, raw)) {
             RunStatus.COMPLETED -> runFlow(second, raw)
             RunStatus.HANDED_OFF -> say("The first one is waiting for you to pay. When you're done, ask me to ${DecisionLayer.describe(second)}.")
             else -> say("The first one didn't finish, so I didn't start ${DecisionLayer.describe(second)}.")
@@ -280,23 +334,26 @@ class Orchestrator(context: Context) {
             utterance = askUser("What command should this answer to? For example, order two garlic bread.") ?: return say("Okay, not learning anything.")
         }
         if (!prepareGuard()) return
+        currentOperation()
         val service = EchoRuntime.service ?: return say("Please turn on the EchoFlow accessibility service first.")
-        recorder = TeachingRecorder(
+        lateinit var recording: TeachingRecorder
+        recording = TeachingRecorder(
             utterance = utterance,
             ownPackage = app.packageName,
             capture = { service.captureNow() },
             previous = { EchoRuntime.snapshots.current() },
-            onCommitTap = { what -> scope.launch { finishTeaching("PAYMENT", "You reached the pay button ($what), so I stopped recording before it.") } },
+            onCommitTap = { what -> scope.launch { finishRecording("PAYMENT", "You reached the pay button ($what), so I stopped recording before it.", recording) } },
             // Live caption: what was just learned, so a wrong tap is noticed (and "undo" fixes it).
-            onRecorded = { what -> teachingCaption("Got it: $what") },
+            onRecorded = { what -> if (recorder === recording) teachingCaption("Got it: $what") },
             // The screen changed with no tap reported (W1). Pop-ups also appear on their own
             // (Zomato's address sheet), so don't switch the tap relay on automatically: suggest it.
             onTapsHidden = {
                 scope.launch(Dispatchers.Main) {
-                    teachingCaption("If I'm missing your taps, say \"record my taps\"")
+                    if (recorder === recording) teachingCaption("If I'm missing your taps, say \"record my taps\"")
                 }
             },
         )
+        recorder = recording
         _state.value = UiState(Mode.TEACHING, "Teaching “$utterance” — show me, then say done")
         // The command names an installed app ("… on Zomato", "… on play store"): open it now,
         // fresh, as replays will. Saves finding it, and the flow starts where replays start.
@@ -337,6 +394,7 @@ class Orchestrator(context: Context) {
     }
 
     private suspend fun finishTeaching(endedAt: String, note: String? = null) {
+        currentOperation()
         val rec = recorder ?: return
         recorder = null
         EchoRuntime.service?.stopTapRelay()
@@ -356,7 +414,8 @@ class Orchestrator(context: Context) {
             say("Something went wrong saving that flow: ${it.message}")
             return
         }
-        Log.i(TAG, "compiled ${actions.size} actions -> ${result.flow.steps.size} steps; dropped=${result.dropped}")
+        Log.i(TAG, "compiled ${actions.size} actions -> ${result.flow.steps.size} steps")
+        currentOperation()
         flows.save(result.flow)
         val f = result.flow
         val slotText = if (f.slots.isEmpty()) "Nothing in it can be changed." else "You can change the " + f.slots.joinToString(", ") { if (it.name == "qty") "quantity" else it.name } + "."
@@ -377,45 +436,67 @@ class Orchestrator(context: Context) {
     private fun onTrip(trip: Trip) {
         // Teaching only ends on screens that need the user (payment, OTP, password, login).
         if (recorder != null && trip.kind != com.echoflow.core.safety.SensitiveKind.OPAQUE_UNKNOWN) {
-            scope.launch { finishTeaching(trip.kind.name, "This is ${trip.kind.spoken}, so I stopped recording.") }
+            val recording = recorder
+            scope.launch { finishRecording(trip.kind.name, "This is ${trip.kind.spoken}, so I stopped recording.", recording) }
         }
+    }
+
+    private fun finishRecording(endedAt: String, note: String? = null, expected: TeachingRecorder? = recorder) {
+        if (expected == null || recorder !== expected) return
+        cancelConversation()
+        launchCommand { if (recorder === expected) finishTeaching(endedAt, note) }
     }
 
     // ---------------- replay ----------------
 
-    private suspend fun runFlow(c: Candidate, utterance: String, note: String = "") {
-        if (!prepareGuard()) return
+    private suspend fun runFlow(c: Candidate, utterance: String, note: String = ""): RunStatus? {
+        val operation = currentOperation()
+        if (!prepareGuard()) return null
+        operation.ensureCurrent()
         // B2: the same steps in another app of the same kind (never saved over the taught flow).
         val flow = c.targetApp?.let { c.flow.retargeted(it, DecisionLayer.appLabel(it)) } ?: c.flow
         val slots = c.slots.filterValues { it.isNotBlank() }
         _state.value = UiState(Mode.RUNNING, "Running “${DecisionLayer.describe(c)}”")
-        runningWhat = "“${DecisionLayer.describe(c)}”"
         say("Okay, ${DecisionLayer.describe(c)}." + if (note.isBlank()) "" else " $note")
+        operation.ensureCurrent()
         val started = System.currentTimeMillis()
-        currentStep = null
-        runJob = scope.launch(Dispatchers.Default) {
-            val result = try {
+        var lastStep: Pair<Int, String>? = null
+        var result: ReplayResult? = null
+        try {
+            result = withContext(Dispatchers.Default) {
                 // With a Gemini key, a step stuck on an unfamiliar screen gets AI help (checked and gated).
                 val advisor = if (gemini.enabled) com.echoflow.core.replay.RecoveryAdvisor { gemini.adviseRecovery(it) } else null
                 val popupRules = !(com.echoflow.app.BuildConfig.DEBUG && EchoRuntime.debugPopupRulesOff)
-                ReplayEngine(AppReplayHost(this@Orchestrator), EchoRuntime.guard, advisor = advisor, popupRules = popupRules).run(flow, slots)
-            } catch (e: CancellationException) {
-                // Record where it was stopped, for "Did the last run succeed?" (T14).
-                val (at, what) = currentStep ?: (0 to null)
-                ReplayResult(RunStatus.CANCELLED, "Stopped at step $at, as you asked.", at, flow.steps.size, what, emptyList())
-            } catch (e: Exception) {
-                Log.e(TAG, "replay crashed", e)
-                ReplayResult(RunStatus.HALTED, "Something went wrong: ${e.message}", 0, flow.steps.size, null, emptyList())
+                ReplayEngine(AppReplayHost(this@Orchestrator, operation) { at, what -> lastStep = at to what },
+                    EchoRuntime.guard, advisor = advisor, popupRules = popupRules).run(flow, slots)
             }
-            // Saved and reported even when the run was stopped: this coroutine is cancelled then,
-            // and without NonCancellable the record, the reply and the IDLE state were all skipped.
-            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
-                finishRun(flow, utterance, slots, started, result, learnPhrase = c.targetApp == null, matchedBy = if (c.source == "llm") "understood with Gemini" else null)
+        } catch (e: CancellationException) {
+            val (at, what) = lastStep ?: (0 to null)
+            result = ReplayResult(RunStatus.CANCELLED, "Stopped at step $at, as you asked.", at, flow.steps.size, what, emptyList())
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "replay crashed")
+            result = ReplayResult(RunStatus.HALTED, "Something went wrong: ${e.javaClass.simpleName}", 0, flow.steps.size, null, emptyList())
+        } finally {
+            // Only persistence survives cancellation; an old result must never speak or reset UI.
+            result?.let { completed ->
+                withContext(NonCancellable) {
+                    saveRun(operation.id, flow, utterance, slots, started, completed, learnPhrase = c.targetApp == null,
+                        matchedBy = if (c.source == "llm") "understood with AI help" else null)
+                }
             }
         }
+        operation.ensureCurrent()
+        val completed = requireNotNull(result)
+        operation.update { _state.value = UiState(Mode.RUNNING, completed.message) }
+        if (completed.status == RunStatus.HANDED_OFF) {
+            operation.update { EchoRuntime.service?.highlightPayButton() }
+        }
+        say(completed.message)
+        return completed.status
     }
 
-    private suspend fun finishRun(flow: Flow, utterance: String, slots: Map<String, String>, started: Long, r: ReplayResult, learnPhrase: Boolean = true, matchedBy: String? = null) {
+    private suspend fun saveRun(operationId: Long, flow: Flow, utterance: String, slots: Map<String, String>, started: Long, r: ReplayResult, learnPhrase: Boolean = true, matchedBy: String? = null) {
         runs.save(
             RunRecord(
                 id = flow.id, utterance = utterance, flowId = flow.id, flowName = flow.template, slots = slots,
@@ -424,34 +505,34 @@ class Orchestrator(context: Context) {
                 message = r.message, events = listOfNotNull(matchedBy) + r.events, sawOnScreen = r.sawOnScreen,
             ),
         )
+        if (com.echoflow.app.BuildConfig.DEBUG) Log.i(TAG, "command event=run id=$operationId status=${r.status.name}")
         // Learn successful paraphrases so they match exactly next time (T3).
         val norm = TextNormalizer.normalize(utterance)
         if (learnPhrase && (r.status == RunStatus.HANDED_OFF || r.status == RunStatus.COMPLETED) &&
             flow.examples.none { TextNormalizer.normalize(it) == norm } && slots == flow.slots.associate { it.name to it.taughtValue }
         ) {
-            flows.save(flow.copy(examples = flow.examples + norm))
-        }
-        withContext(Dispatchers.Main) {
-            _state.value = UiState(Mode.IDLE, r.message)
-            // "Your turn": show where to finish (the app's Pay / Place order button).
-            if (r.status == RunStatus.HANDED_OFF) EchoRuntime.service?.highlightPayButton()
-            say(r.message)
+            flows.learnExample(flow.id, norm)
         }
     }
 
-    private suspend fun stop() {
+    private fun cancelConversation(): Boolean {
+        val cancelled = commands.cancel()
+        ++listenSession
         voice?.stopSpeaking()
         voice?.cancelListening()
         typedAnswer?.complete(null)
-        if (runJob?.isActive == true) {
-            runJob?.cancel()
-            // Ready for the next command at once (the run's own reply follows).
-            _state.value = UiState(Mode.IDLE, "Stopped")
-        } else if (recorder != null) {
-            cancelTeaching()
-        } else {
-            say("Nothing is running.")
+        typedAnswer = null
+        return cancelled
+    }
+
+    private fun stop() {
+        val cancelled = cancelConversation()
+        val teaching = recorder != null
+        if (teaching) {
+            recorder = null
+            EchoRuntime.service?.stopTapRelay()
         }
+        _state.value = UiState(Mode.IDLE, if (teaching) "Okay, I discarded that." else if (cancelled) "Stopped" else "Nothing is running.")
     }
 
     private suspend fun resumeAfterHandOff() {
@@ -464,10 +545,26 @@ class Orchestrator(context: Context) {
         }
     }
 
+    /** The app screen in front right now, or null for EchoFlow's own screens (or no capture). */
+    private suspend fun freshCommandScreen(): com.echoflow.core.model.ScreenSnapshot? {
+        val operation = currentOperation()
+        val capture = EchoRuntime.service?.captureForCommand()
+        operation.ensureCurrent()
+        return (capture as? com.echoflow.app.llm.CommandScreenCapture.External)?.snapshot
+    }
+
+    private suspend fun safeToStartFrom(snap: com.echoflow.core.model.ScreenSnapshot): Boolean {
+        val verdict = EchoRuntime.guard.classify(snap)
+        if (!verdict.isSensitive) return true
+        EchoRuntime.guard.onSnapshot(snap) // trip now, as the screen watcher would
+        say("You're on ${verdict.primaryKind?.spoken ?: "a sensitive screen"}. Please finish it yourself first, then ask again.")
+        return false
+    }
+
     /** A new command from the user re-arms the guard, but only away from sensitive screens. */
-    private suspend fun prepareGuard(): Boolean {
+    private suspend fun prepareGuard(fresh: com.echoflow.core.model.ScreenSnapshot? = null): Boolean {
         if (!EchoRuntime.guard.isTripped) return true
-        val snap = EchoRuntime.snapshots.current() ?: return true
+        val snap = fresh ?: EchoRuntime.snapshots.current() ?: return true
         return when (val r = EchoRuntime.guard.resume(snap, userConfirmed = true)) {
             is ResumeResult.StillSensitive -> {
                 say("You're on ${r.verdict.primaryKind?.spoken ?: "a sensitive screen"}. Please leave it first, then ask again.")
@@ -477,10 +574,22 @@ class Orchestrator(context: Context) {
         }
     }
 
+    private suspend fun reportLastRun() {
+        val last = runs.last()
+        val incomplete = runs.state.value.unreadableFiles > 0
+        say(when {
+            last != null -> (if (incomplete) "Some history couldn't be read. From the last readable record: " else "") + last.spokenSummary()
+            incomplete -> "I couldn't read the saved run history. Its files have been kept."
+            else -> "I haven't run anything yet."
+        })
+    }
+
     private suspend fun listFlows() {
         val all = flows.all()
         // Said with the taught values ("order a garlic bread on dominos"), never as "{item}", plus what can change.
-        say(if (all.isEmpty()) "I haven't learned anything yet." else "I know ${all.size}: " + all.joinToString("; ") { f ->
+        val incomplete = flows.state.value.unreadableFiles > 0
+        say((if (incomplete) "Some saved lessons couldn't be read. " else "") +
+            if (all.isEmpty()) { if (incomplete) "Their files have been kept." else "I haven't learned anything yet." } else "I know ${all.size}: " + all.joinToString("; ") { f ->
             val taught = DecisionLayer.describe(Candidate(f, 1.0, f.slots.associate { it.name to it.taughtValue }, "list"))
             val change = f.slots.map { it.name }.filter { it != "qty" }
             if (change.isEmpty()) taught else "$taught (you can change the ${change.joinToString(" and ")})"
@@ -490,41 +599,56 @@ class Orchestrator(context: Context) {
     // ---------------- voice ----------------
 
     suspend fun askUser(question: String, choices: List<String> = emptyList()): String? = withContext(Dispatchers.Main) {
+        val operation = currentOperation()
         val previous = _state.value
-        Log.i(TAG, "ask: $question | choices=$choices")
+        Log.i(TAG, "asking user; choice count=${choices.size}")
         _state.value = previous.copy(mode = Mode.ASKING, question = question, choices = choices, status = question)
         val deferred = kotlinx.coroutines.CompletableDeferred<String?>()
         typedAnswer = deferred
+        if (com.echoflow.app.BuildConfig.DEBUG) Log.i(TAG, "command event=ask id=${operation.id}")
         try {
-            // Spoken alongside: a tap or typed answer mid-question ends it (onChoice / onTyped).
-            val speaking = scope.launch(Dispatchers.Main) { voice?.speak(question) }
-            while (speaking.isActive && !deferred.isCompleted) kotlinx.coroutines.delay(40)
-            if (deferred.isCompleted) { speaking.cancel(); voice?.stopSpeaking() }
-            for (attempt in 0 until 2) {
-                if (deferred.isCompleted) break
-                if (attempt > 0) voice?.speak("Sorry, I didn't catch that. $question")
-                // A typed answer or a choice button completes `deferred` and cancels listening.
-                val heard = voice?.listen()
-                if (heard != null && !deferred.isCompleted) deferred.complete(heard)
+            coroutineScope {
+                // Speech is a child of this question and ends when its command is cancelled.
+                val speaking = launch { voice?.speak(question) }
+                while (speaking.isActive && !deferred.isCompleted) kotlinx.coroutines.delay(40)
+                if (deferred.isCompleted) { speaking.cancel(); voice?.stopSpeaking() }
+                for (attempt in 0 until 2) {
+                    if (deferred.isCompleted) break
+                    if (attempt > 0) voice?.speak("Sorry, I didn't catch that. $question")
+                    val heard = voice?.listen()
+                    operation.ensureCurrent()
+                    if (heard != null && !deferred.isCompleted) deferred.complete(heard)
+                }
+                if (deferred.isCompleted) deferred.await() else null
             }
-            if (deferred.isCompleted) deferred.await() else null
         } finally {
-            typedAnswer = null
-            _state.value = _state.value.copy(mode = if (runJob?.isActive == true) Mode.RUNNING else previous.mode.let { if (it == Mode.ASKING) Mode.IDLE else it }, question = null, choices = emptyList())
+            deferred.cancel()
+            if (typedAnswer === deferred) {
+                typedAnswer = null
+                operation.update {
+                    _state.value = _state.value.copy(mode = previous.mode.let { if (it == Mode.ASKING) Mode.IDLE else it }, question = null, choices = emptyList())
+                }
+            }
         }
     }
 
-    private suspend fun listen(): String? = voice?.listen()
-
-    suspend fun say(text: String) {
-        Log.i(TAG, "say: $text")
-        status(text)
-        voice?.speak(text)
+    private suspend fun listen(): String? {
+        val operation = currentOperation()
+        return voice?.listen().also { operation.ensureCurrent() }
     }
 
-    fun sayAsync(text: String) {
+    suspend fun say(text: String) = withContext(Dispatchers.Main) {
+        val operation = currentOperation()
         status(text)
-        voice?.speakAsync(text)
+        voice?.speak(text)
+        operation.ensureCurrent()
+    }
+
+    internal fun sayAsync(text: String, operation: CommandSession.Operation) {
+        operation.update {
+            status(text)
+            voice?.speakAsync(text)
+        }
     }
 
     private suspend fun forget(what: String) {
@@ -536,6 +660,7 @@ class Orchestrator(context: Context) {
         val name = DecisionLayer.describe(Candidate(hit, 1.0, hit.slots.associate { it.name to it.taughtValue }, "exact"))
         val a = askUser("Forget how to $name? Say yes or no.", listOf("yes", "no"))
         if (a != null && ReplayEngine.isYes(a)) {
+            currentOperation()
             flows.delete(hit.id)
             say("Okay, I forgot how to $name.")
         } else say("Okay, I'll keep it.")
@@ -550,7 +675,10 @@ class Orchestrator(context: Context) {
 
     private companion object {
         val FORGET = Regex("^(?:please )?(?:forget|delete|remove|unlearn)(?: how to)? (.+)$")
-        val RELAY_WORDS = setOf("record my taps", "record taps", "record the taps", "record my tabs", "record tabs", "you missed my tap", "you are missing my taps", "youre missing my taps")
+        // Speech recognition often hears "taps" as "tab" or "tabs"; "clicks" is heard more reliably.
+        val RELAY_WORDS = setOf("record my taps", "record taps", "record the taps", "record my tabs", "record tabs",
+            "record my tap", "record my tab", "record my clicks", "record clicks", "record the clicks",
+            "you missed my tap", "you are missing my taps", "youre missing my taps")
         val UNDO_WORDS = setOf("undo", "undo that", "undo it", "undo last step", "undo the last step", "remove last step", "remove the last step", "scratch that", "go back one step")
         const val TAG = "EchoOrchestrator"
     }

@@ -1,12 +1,18 @@
 {
-  "name": "echoflow-relay",
+  "name": "echoflow-ai",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
+    "test": "node --test",
     "deploy": "wrangler deploy"
   },
   "devDependencies": {
+    "esbuild": "0.28.1",
+    "miniflare": "5.20261006.0-alpha",
     "wrangler": "^4.144.0"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.132.1"
   }
 }
